@@ -9,7 +9,9 @@ import shutil
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
@@ -24,26 +26,19 @@ class Lean4LanguageServer(SolidLanguageServer):
     Requires ``lean`` to be installed and available on PATH (typically via elan).
     """
 
+    LEAN = SystemCommand(
+        product_name="Lean 4",
+        names=("lean",),
+        installation_hint="Please install Lean 4 via elan (https://github.com/leanprover/elan) and make sure that `lean` is in your PATH:\n"
+        "  curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh",
+    )
+
     _IGNORED_DIRNAMES = (".lake", "build")
 
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+    class DependencyProvider(LanguageServerDependencyProviderSystemCommand):
         def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, repository_root_path: str):
-            super().__init__(custom_settings, ls_resources_dir)
+            super().__init__(custom_settings, ls_resources_dir, Lean4LanguageServer.LEAN, launch_args=["--server"])
             self._repository_root_path = repository_root_path
-
-        def _get_or_install_core_dependency(self) -> str:
-            lean_path = shutil.which("lean")
-            if lean_path is None:
-                raise RuntimeError(
-                    "lean is not installed or not in PATH.\n"
-                    "Please install Lean 4 via elan: https://github.com/leanprover/elan\n"
-                    "  curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh\n"
-                    "After installation, make sure 'lean' is available on your PATH."
-                )
-            return lean_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "--server"]
 
         @override
         def create_launch_command_env(self) -> dict[str, str]:
@@ -83,7 +78,6 @@ class Lean4LanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "lean4",
             solidlsp_settings,
         )

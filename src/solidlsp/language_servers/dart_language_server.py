@@ -53,7 +53,7 @@ class DartLanguageServer(SolidLanguageServer):
         """
         Creates a DartServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        super().__init__(config, repository_root_path, None, "dart", solidlsp_settings)
+        super().__init__(config, repository_root_path, "dart", solidlsp_settings)
         # Set once the Dart analysis server reports it has finished its initial workspace scan,
         # via either notification it sends for this (see _start_server).
         self.analysis_complete = threading.Event()

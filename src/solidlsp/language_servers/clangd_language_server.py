@@ -90,7 +90,7 @@ class ClangdLanguageServer(SolidLanguageServer):
         """
         Creates a ClangdLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        super().__init__(config, repository_root_path, None, "cpp", solidlsp_settings)
+        super().__init__(config, repository_root_path, "cpp", solidlsp_settings)
 
     @override
     def _raw_document_symbols_cache_fingerprint(self) -> Hashable:

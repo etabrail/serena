@@ -8,12 +8,12 @@ from collections.abc import Hashable
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import RawDocumentSymbol, ReferenceLocationsResult, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.subprocess_util import subprocess_run
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +22,14 @@ class SourceKitLSP(SolidLanguageServer):
     """
     Provides Swift specific instantiation of the LanguageServer class using sourcekit-lsp.
     """
+
+    SOURCEKIT_LSP = SystemCommand(
+        product_name="sourcekit-lsp",
+        names=("sourcekit-lsp",),
+        check_args=("-h",),
+        installation_hint="Please install it as described in https://github.com/apple/sourcekit-lsp#installation "
+        "and make sure that it is in your PATH.",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider")
     _IGNORED_DIRNAMES = (
@@ -32,31 +40,14 @@ class SourceKitLSP(SolidLanguageServer):
         "build",  # common output directory
     )
 
-    @staticmethod
-    def _get_sourcekit_lsp_version() -> str:
-        """Get the installed sourcekit-lsp version or raise error if sourcekit was not found."""
-        try:
-            result = subprocess_run(["sourcekit-lsp", "-h"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-            else:
-                raise Exception(f"`sourcekit-lsp -h` resulted in: {result}")
-        except Exception as e:
-            raise RuntimeError(
-                "Could not find sourcekit-lsp, please install it as described in https://github.com/apple/sourcekit-lsp#installation"
-                "And make sure it is available on your PATH."
-            ) from e
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        sourcekit_version = self._get_sourcekit_lsp_version()
-        log.info(f"Starting sourcekit lsp with version: {sourcekit_version}")
-
-        super().__init__(
-            config, repository_root_path, ProcessLaunchInfo(cmd="sourcekit-lsp", cwd=repository_root_path), "swift", solidlsp_settings
-        )
-        self.request_id = 0
+        super().__init__(config, repository_root_path, "swift", solidlsp_settings)
         self._did_sleep_before_requesting_references = False
         self._initialization_timestamp: float | None = None
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.SOURCEKIT_LSP)
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

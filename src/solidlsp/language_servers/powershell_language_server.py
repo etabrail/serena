@@ -11,8 +11,6 @@ You can pass the following entries in ``ls_specific_settings["powershell"]``:
 # SPDX-License-Identifier: MIT
 
 import logging
-import os
-import platform
 import shutil
 import tempfile
 import threading
@@ -21,12 +19,13 @@ from pathlib import Path
 
 from overrides import override
 
-from solidlsp.language_servers.release import Release, ReleaseAsset
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
+from solidlsp.language_servers.system_command import SystemCommand
 from solidlsp.ls import DocumentDiagnosticsResult, LSPConstants, RawDocumentSymbol, SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import PlatformId
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -51,152 +50,108 @@ class PowerShellLanguageServer(SolidLanguageServer):
         legacy_install_dir_name="powershell",
         installation_hint="See https://github.com/PowerShell/PowerShellEditorServices for more details.",
     )
+    PWSH = SystemCommand(
+        product_name="PowerShell Core (pwsh)",
+        names=("pwsh",),
+        fallback_paths=(
+            # Windows
+            "${PROGRAMFILES}/PowerShell/7/pwsh.exe",
+            "${PROGRAMFILES}/PowerShell/7-preview/pwsh.exe",
+            "~/AppData/Local/Microsoft/PowerShell/pwsh.exe",
+            # macOS and Linux
+            "/usr/bin/pwsh",
+            "/usr/local/bin/pwsh",
+            "/opt/homebrew/bin/pwsh",
+            "/opt/microsoft/powershell/7/pwsh",
+            "~/.dotnet/tools/pwsh",
+        ),
+        installation_hint="Please install PowerShell 7+ from https://github.com/PowerShell/PowerShell",
+    )
 
     _IGNORED_DIRNAMES = ("bin", "obj", ".vscode", "TestResults", "Output")
 
-    @staticmethod
-    def _get_pwsh_path() -> str | None:
-        """Get the path to PowerShell Core (pwsh) executable."""
-        # Check if pwsh is in PATH
-        pwsh = shutil.which("pwsh")
-        if pwsh:
-            return pwsh
-
-        # Check common installation locations
-        home = Path.home()
-        system = platform.system()
-
-        possible_paths: list[Path] = []
-        if system == "Windows":
-            possible_paths = [
-                Path(os.environ.get("PROGRAMFILES", "C:\\Program Files")) / "PowerShell" / "7" / "pwsh.exe",
-                Path(os.environ.get("PROGRAMFILES", "C:\\Program Files")) / "PowerShell" / "7-preview" / "pwsh.exe",
-                home / "AppData" / "Local" / "Microsoft" / "PowerShell" / "pwsh.exe",
-            ]
-        elif system == "Darwin":
-            possible_paths = [
-                Path("/usr/local/bin/pwsh"),
-                Path("/opt/homebrew/bin/pwsh"),
-                home / ".dotnet" / "tools" / "pwsh",
-            ]
-        else:  # Linux
-            possible_paths = [
-                Path("/usr/bin/pwsh"),
-                Path("/usr/local/bin/pwsh"),
-                Path("/opt/microsoft/powershell/7/pwsh"),
-                home / ".dotnet" / "tools" / "pwsh",
-            ]
-
-        for path in possible_paths:
-            if path.exists():
-                return str(path)
-
-        return None
-
-    @classmethod
-    def _setup_runtime_dependency(cls, solidlsp_settings: SolidLSPSettings) -> tuple[str, str, str]:
-        """
-        Check if required PowerShell runtime dependencies are available.
-        Downloads PowerShell Editor Services if not present.
-
-        Returns:
-            tuple: (pwsh_path, start_script_path, bundled_modules_path)
-
-        """
-        # Check for PowerShell Core
-        pwsh_path = cls._get_pwsh_path()
-        if not pwsh_path:
-            raise RuntimeError(
-                "PowerShell Core (pwsh) is not installed or not in PATH. "
-                "Please install PowerShell 7+ from https://github.com/PowerShell/PowerShell"
-            )
-
-        # install PowerShell Editor Services if necessary
-        ps_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.POWERSHELL)
-        pses_version = ps_settings.get("pses_version", cls.RELEASE.default_version)
-        pses_path = cls.RELEASE.ensure_installed(cls.ls_resources_dir(solidlsp_settings), pses_version)
-
-        # The bundled modules path is the directory containing PowerShellEditorServices
-        bundled_modules_path = str(Path(pses_path).parent)
-        psscriptanalyzer_version = ps_settings.get("psscriptanalyzer_version", PSSCRIPTANALYZER_VERSION)
-        psscriptanalyzer_path = Path(bundled_modules_path) / "PSScriptAnalyzer" / psscriptanalyzer_version
-
-        def _ps_quote(value: str) -> str:
-            return "'" + value.replace("'", "''") + "'"
-
-        if not psscriptanalyzer_path.exists():
-            log.info(f"PSScriptAnalyzer {psscriptanalyzer_version} not found. Installing...")
-            subprocess_run(
-                [
-                    pwsh_path,
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        "Save-Module "
-                        "-Name PSScriptAnalyzer "
-                        f"-RequiredVersion {_ps_quote(psscriptanalyzer_version)} "
-                        f"-Path {_ps_quote(bundled_modules_path)} "
-                        "-Force "
-                        "-ErrorAction Stop"
-                    ),
-                ],
-                check=True,
-                capture_output=False,
-            )
-
-        return pwsh_path, pses_path, bundled_modules_path
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        pwsh_path, pses_path, bundled_modules_path = self._setup_runtime_dependency(solidlsp_settings)
+        super().__init__(config, repository_root_path, "powershell", solidlsp_settings)
+        self.server_ready = threading.Event()
 
-        # Create a per-instance temp directory for PSES logs and session details (cleaned in stop())
-        self._pses_temp_dir = Path(tempfile.mkdtemp(prefix="solidlsp_pses_"))
-        log_path = self._pses_temp_dir / "pses.log"
-        session_details_path = self._pses_temp_dir / "session.json"
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-        def _ps_quote(value: str | Path) -> str:
+    class DependencyProvider(LanguageServerDependencyProviderRelease):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
+            super().__init__(custom_settings, ls_resources_dir, PowerShellLanguageServer.RELEASE, version_setting_key="pses_version")
+            self._session_dir: Path | None = None
+            """the temporary directory for the logs and the session details of the language server (if it was created)"""
+
+        @staticmethod
+        def _quote(value: str | Path) -> str:
             return "'" + str(value).replace("'", "''") + "'"
 
-        # Build the command to start PowerShell Editor Services in stdio mode
-        # PSES requires several parameters beyond just -Stdio
-        # Using list format for robust argument handling - the PowerShell command
-        # after -Command must be a single string element
-        pses_command = (
-            f"& {_ps_quote(pses_path)} "
-            f"-HostName 'SolidLSP' "
-            f"-HostProfileId 'solidlsp' "
-            f"-HostVersion '1.0.0' "
-            f"-BundledModulesPath {_ps_quote(bundled_modules_path)} "
-            f"-LogPath {_ps_quote(log_path)} "
-            f"-LogLevel 'Information' "
-            f"-SessionDetailsPath {_ps_quote(session_details_path)} "
-            f"-Stdio"
-        )
-        cmd: list[str] = [
-            pwsh_path,
-            "-NoLogo",
-            "-NoProfile",
-            "-Command",
-            pses_command,
-        ]
+        @staticmethod
+        def _get_modules_path(core_path: str) -> str:
+            """
+            :param core_path: the path of the script which starts PowerShell Editor Services
+            :return: the directory in which PowerShell Editor Services looks for the modules on which it depends
+            """
+            return str(Path(core_path).parent)
 
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=cmd, cwd=repository_root_path),
-            "powershell",
-            solidlsp_settings,
-        )
-        self.server_ready = threading.Event()
+        @override
+        def _get_or_install_managed(self) -> str:
+            pwsh_path = PowerShellLanguageServer.PWSH.get_path()
+            core_path = super()._get_or_install_managed()
+            self._install_script_analyzer(pwsh_path, self._get_modules_path(core_path))
+            return core_path
+
+        def _install_script_analyzer(self, pwsh_path: str, modules_path: str) -> None:
+            version = self._custom_settings.get("psscriptanalyzer_version", PSSCRIPTANALYZER_VERSION)
+            if (Path(modules_path) / "PSScriptAnalyzer" / version).exists():
+                return
+            log.info(f"PSScriptAnalyzer {version} not found. Installing...")
+            save_command = (
+                "Save-Module "
+                "-Name PSScriptAnalyzer "
+                f"-RequiredVersion {self._quote(version)} "
+                f"-Path {self._quote(modules_path)} "
+                "-Force "
+                "-ErrorAction Stop"
+            )
+            subprocess_run([pwsh_path, "-NoLogo", "-NoProfile", "-Command", save_command], check=True, capture_output=False)
+
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            pwsh_path = PowerShellLanguageServer.PWSH.get_path()
+            self._session_dir = Path(tempfile.mkdtemp(prefix="solidlsp_pses_"))
+
+            # start PowerShell Editor Services in stdio mode, which requires several parameters beyond just -Stdio.
+            # The PowerShell command after -Command must be a single argument
+            pses_command = (
+                f"& {self._quote(core_path)} "
+                f"-HostName 'SolidLSP' "
+                f"-HostProfileId 'solidlsp' "
+                f"-HostVersion '1.0.0' "
+                f"-BundledModulesPath {self._quote(self._get_modules_path(core_path))} "
+                f"-LogPath {self._quote(self._session_dir / 'pses.log')} "
+                f"-LogLevel 'Information' "
+                f"-SessionDetailsPath {self._quote(self._session_dir / 'session.json')} "
+                f"-Stdio"
+            )
+            return [pwsh_path, "-NoLogo", "-NoProfile", "-Command", pses_command]
+
+        def remove_session_dir(self) -> None:
+            """
+            Removes the logs and the session details of the language server.
+            """
+            if self._session_dir is not None:
+                shutil.rmtree(self._session_dir, ignore_errors=True)
 
     @override
     def stop(self, shutdown_timeout: float = 2.0) -> None:
         try:
             super().stop(shutdown_timeout=shutdown_timeout)
         finally:
-            if hasattr(self, "_pses_temp_dir") and self._pses_temp_dir.exists():
-                shutil.rmtree(self._pses_temp_dir, ignore_errors=True)
+            if isinstance(self._dependency_provider, self.DependencyProvider):
+                self._dependency_provider.remove_session_dir()
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

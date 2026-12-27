@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: MIT
 
 import logging
-import shutil
 
+from overrides import override
+
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -19,6 +21,12 @@ class RegalLanguageServer(SolidLanguageServer):
     Regal is the official linter and language server for Rego (Open Policy Agent's policy language).
     See: https://github.com/StyraInc/regal
     """
+
+    REGAL = SystemCommand(
+        product_name="Regal",
+        names=("regal",),
+        installation_hint="Please install it from https://github.com/StyraInc/regal or via your package manager.",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
     _IGNORED_DIRNAMES = (".regal", ".opa")
@@ -33,17 +41,10 @@ class RegalLanguageServer(SolidLanguageServer):
         :param repository_root_path: Path to the repository root
         :param solidlsp_settings: Settings for solidlsp
         """
-        # Regal should be installed system-wide (via CI or user installation)
-        regal_executable_path = shutil.which("regal")
-        if not regal_executable_path:
-            raise RuntimeError(
-                "Regal language server not found. Please install it from https://github.com/StyraInc/regal or via your package manager."
-            )
+        super().__init__(config, repository_root_path, "rego", solidlsp_settings)
 
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=[regal_executable_path, "language-server"], cwd=repository_root_path),
-            "rego",
-            solidlsp_settings,
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(
+            self._custom_settings, self._ls_resources_dir, self.REGAL, launch_args=["language-server"]
         )

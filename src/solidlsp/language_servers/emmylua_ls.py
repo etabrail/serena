@@ -63,7 +63,7 @@ class EmmyLuaLanguageServer(SolidLanguageServer):
     )
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "lua", solidlsp_settings)
+        super().__init__(config, repository_root_path, "lua", solidlsp_settings)
 
     @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

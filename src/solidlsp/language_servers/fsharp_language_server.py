@@ -15,11 +15,10 @@ from overrides import override
 
 from serena.util.dotnet import DotNETUtil
 from solidlsp import ls_types
-from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -54,14 +53,48 @@ class FSharpLanguageServer(SolidLanguageServer):
         Creates an FSharpLanguageServer instance. This class is not meant to be instantiated directly.
         Use LanguageServer.create() instead.
         """
-        fsharp_lsp_executable_path = self._setup_runtime_dependencies(config, solidlsp_settings)
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=fsharp_lsp_executable_path, cwd=repository_root_path),
-            "fsharp",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "fsharp", solidlsp_settings)
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+
+    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            # determine the installation directory (legacy unversioned dir reserved for INITIAL)
+            version = self._custom_settings.get("fsautocomplete_version", DEFAULT_FSAUTOCOMPLETE_VERSION)
+            dotnet_exe = DotNETUtil("8.0", allow_higher_version=True).get_dotnet_path_or_raise()
+            dirname = "fsharp-lsp" if version == INITIAL_FSAUTOCOMPLETE_VERSION else f"fsharp-lsp-{version}"
+            install_dir = os.path.join(self._ls_resources_dir, dirname)
+            executable_path = os.path.join(install_dir, "fsautocomplete" + (".exe" if os.name == "nt" else ""))
+
+            # install the .NET tool if necessary
+            if not os.path.exists(executable_path):
+                log.info(f"FsAutoComplete executable not found at {executable_path}. Installing...")
+                os.makedirs(install_dir, exist_ok=True)
+                try:
+                    result = subprocess_run(
+                        [dotnet_exe, "tool", "install", "--tool-path", install_dir, "fsautocomplete", "--version", version],
+                        cwd=install_dir,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    log.info("FsAutoComplete installed successfully")
+                    log.debug(f"Installation output: {result.stdout}")
+                except subprocess.CalledProcessError as e:
+                    raise RuntimeError(f"Failed to install FsAutoComplete: {e.stderr}") from e
+                if not os.path.exists(executable_path):
+                    raise FileNotFoundError(
+                        f"FsAutoComplete executable not found at {executable_path}, something went wrong with the installation."
+                    )
+
+            return executable_path
+
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            return [core_path, "--adaptive-lsp-server-enabled", "--project-graph-enabled", "--use-fcs-transparent-compiler"]
 
     def _fix_module_selection_range(
         self, symbol: ls_types.UnifiedSymbolInformation, file_content: str
@@ -129,65 +162,6 @@ class FSharpLanguageServer(SolidLanguageServer):
 
         fixed_root_symbols = [fix_symbol_and_children(sym) for sym in document_symbols.root_symbols]
         return DocumentSymbols(fixed_root_symbols)
-
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
-        """
-        Setup runtime dependencies for F# Language Server and return the command to start the server.
-        """
-        fsharp_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.FSHARP)
-        fsautocomplete_version = fsharp_settings.get("fsautocomplete_version", DEFAULT_FSAUTOCOMPLETE_VERSION)
-        dotnet_exe = DotNETUtil("8.0", allow_higher_version=True).get_dotnet_path_or_raise()
-
-        RuntimeDependencyCollection(
-            [
-                RuntimeDependency(
-                    id="fsautocomplete",
-                    description="FsAutoComplete (Ionide F# Language Server)",
-                    command=f"dotnet tool install --tool-path ./ fsautocomplete --version {fsautocomplete_version}",
-                    platform_id="any",
-                ),
-            ]
-        )
-
-        # Install FsAutoComplete if not already installed
-        # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-        ls_dirname = "fsharp-lsp" if fsautocomplete_version == INITIAL_FSAUTOCOMPLETE_VERSION else f"fsharp-lsp-{fsautocomplete_version}"
-        fsharp_ls_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), ls_dirname)
-        fsautocomplete_path = os.path.join(fsharp_ls_dir, "fsautocomplete")
-
-        # Handle Windows executable extension
-        if os.name == "nt":
-            fsautocomplete_path += ".exe"
-
-        if not os.path.exists(fsautocomplete_path):
-            log.info(f"FsAutoComplete executable not found at {fsautocomplete_path}. Installing...")
-
-            # Ensure the directory exists
-            os.makedirs(fsharp_ls_dir, exist_ok=True)
-
-            # Install FsAutoComplete using dotnet tool install
-            try:
-                result = subprocess_run(
-                    [dotnet_exe, "tool", "install", "--tool-path", fsharp_ls_dir, "fsautocomplete", "--version", fsautocomplete_version],
-                    cwd=fsharp_ls_dir,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                log.info("FsAutoComplete installed successfully")
-                log.debug(f"Installation output: {result.stdout}")
-            except subprocess.CalledProcessError as e:
-                log.error(f"Failed to install FsAutoComplete: {e.stderr}")
-                raise RuntimeError(f"Failed to install FsAutoComplete: {e.stderr}")
-
-        if not os.path.exists(fsautocomplete_path):
-            raise FileNotFoundError(
-                f"FsAutoComplete executable not found at {fsautocomplete_path}, something went wrong with the installation."
-            )
-
-        # FsAutoComplete uses --lsp flag for LSP mode
-        return [fsautocomplete_path, "--adaptive-lsp-server-enabled", "--project-graph-enabled", "--use-fcs-transparent-compiler"]
 
     def _create_base_initialize_params(self) -> dict:
         """

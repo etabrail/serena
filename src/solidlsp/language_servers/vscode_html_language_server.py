@@ -55,7 +55,6 @@ class VsCodeHtmlLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "html",
             solidlsp_settings,
         )

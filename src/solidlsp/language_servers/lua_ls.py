@@ -87,7 +87,7 @@ class LuaLanguageServer(SolidLanguageServer):
             return next((str(path) for path in common_paths if path.exists()), None)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "lua", solidlsp_settings)
+        super().__init__(config, repository_root_path, "lua", solidlsp_settings)
         self.request_id = 0
 
     @override

@@ -39,7 +39,7 @@ class _ScriptedLanguageServer(SolidLanguageServer):
         self._references = references
         self._document_symbols = document_symbols
         settings = SolidLSPSettings(solidlsp_dir=str(repository_root_path / ".solidlsp"), project_data_path=str(repository_root_path))
-        super().__init__(LanguageServerConfig(LanguageServerId.PYTHON), str(repository_root_path), None, "python", settings)
+        super().__init__(LanguageServerConfig(LanguageServerId.PYTHON), str(repository_root_path), "python", settings)
         self.server_started = True
 
     def _create_language_server_interface(self, logging_fn: Callable[[str, str, StringDict | str], None] | None) -> LanguageServerInterface:

@@ -14,10 +14,11 @@ from typing import cast
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,12 @@ class JediServer(SolidLanguageServer):
     Provides Python specific instantiation of the LanguageServer class. Contains various configurations and settings specific to Python.
     """
 
+    JEDI_LANGUAGE_SERVER = SystemCommand(
+        product_name="jedi-language-server",
+        names=("jedi-language-server",),
+        installation_hint="Please install it, e.g. with `pip install jedi-language-server`, and make sure that it is in your PATH.",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
     _IGNORED_DIRNAMES = ("venv", "__pycache__")
 
@@ -35,13 +42,11 @@ class JediServer(SolidLanguageServer):
         """
         Creates a JediServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd="jedi-language-server", cwd=repository_root_path),
-            "python",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "python", solidlsp_settings)
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.JEDI_LANGUAGE_SERVER)
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable | None:

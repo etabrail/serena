@@ -119,5 +119,10 @@
   "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.aarch64.tar.xz": "324a7e89de8fa2aed0d0c28f3dab59cf84c6d74264022c00c22af665ed1a09bb",
   "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.darwin.x86_64.tar.xz": "ef27684f23279d112d8ad84e0823642e43f838993bbb8c0963db9b58a90464c2",
   "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.darwin.aarch64.tar.xz": "bbd2f14826328eee7679da7221f2bc3afb011f6a928b848c80c321f6046ddf81",
-  "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.zip": "eb6cd53a54ea97a56540e9d296ce7e2fa68715aa507ff23574646c1e12b2e143"
+  "https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.zip": "eb6cd53a54ea97a56540e9d296ce7e2fa68715aa507ff23574646c1e12b2e143",
+  "https://github.com/elixir-lang/expert/releases/download/v0.1.10/expert_linux_amd64": "af29d5270503263139f10fccb597430feb0c510da48386821b176fbfdfe33f8d",
+  "https://github.com/elixir-lang/expert/releases/download/v0.1.10/expert_linux_arm64": "eaac1a779dc8319099576edcd0c43dde3a383abf2e75ccd6989cdabf3900cd9b",
+  "https://github.com/elixir-lang/expert/releases/download/v0.1.10/expert_darwin_amd64": "5cb885b7e83e73c9c8fc16c27f398391311629113a0a6e26134e5ae4b7005035",
+  "https://github.com/elixir-lang/expert/releases/download/v0.1.10/expert_darwin_arm64": "992a7c6c0ad062667d6518ca378c62fe3a465d3f57350d5123028741195f1e1a",
+  "https://github.com/elixir-lang/expert/releases/download/v0.1.10/expert_windows_amd64.exe": "163cb83a75316d77068fd1d00eb43e113dd2bb2d417af48d3e5374f6763a5880"
 }

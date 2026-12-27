@@ -68,7 +68,6 @@ class AdaLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "ada",
             solidlsp_settings,
         )

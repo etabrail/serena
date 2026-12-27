@@ -5,11 +5,12 @@ language server built into the Deno CLI (``deno lsp``).
 # SPDX-License-Identifier: MIT
 
 import logging
-import shutil
 
 from overrides import override
 
-from solidlsp.ls import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath, SolidLanguageServer
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.workspace_configuration import WorkspaceConfiguration
@@ -31,6 +32,13 @@ class DenoLanguageServer(SolidLanguageServer):
     ``languages: [deno]`` in ``project.yml``.
     """
 
+    DENO = SystemCommand(
+        product_name="Deno",
+        names=("deno",),
+        installation_hint="Please install Deno (https://docs.deno.com/runtime/getting_started/installation/), "
+        "which bundles the language server, and make sure that it is in your PATH.",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
     # node_modules appears in Deno projects using npm compatibility; vendor/ holds
     # vendored remote dependencies. Neither should be indexed as project sources.
@@ -44,28 +52,13 @@ class DenoLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "typescript",
             solidlsp_settings,
         )
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """Return the path to the ``deno`` executable (the language server ships with it)."""
-            deno_path = shutil.which("deno")
-            if deno_path is None:
-                raise FileNotFoundError(
-                    "The 'deno' executable was not found on PATH. Install Deno "
-                    "(https://docs.deno.com/runtime/getting_started/installation/) — it bundles "
-                    "the language server used here — and ensure 'deno' is on your PATH."
-                )
-            return deno_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path, "lsp"]
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.DENO, launch_args=["lsp"])
 
     def _get_language_id_for_file(self, relative_file_path: str) -> str:
         # deno lsp relies on the correct languageId; .tsx/.jsx in particular must not

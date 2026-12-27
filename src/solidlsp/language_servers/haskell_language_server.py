@@ -5,14 +5,14 @@ Provides Haskell specific instantiation of the LanguageServer class. Contains va
 
 import logging
 import os
-import shutil
 import time
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
@@ -25,84 +25,58 @@ class HaskellLanguageServer(SolidLanguageServer):
     Uses Haskell Language Server (HLS) for LSP functionality.
     """
 
-    _IGNORED_DIRNAMES = ("dist", "dist-newstyle", ".stack-work", ".cabal-sandbox")
-
-    @staticmethod
-    def _ensure_hls_installed() -> str:
-        """Ensure haskell-language-server-wrapper is available."""
-        # Try common locations
-        common_paths = [
-            shutil.which("haskell-language-server-wrapper"),
+    HLS_WRAPPER = SystemCommand(
+        product_name="Haskell Language Server",
+        names=("haskell-language-server-wrapper",),
+        fallback_paths=(
             "/opt/homebrew/bin/haskell-language-server-wrapper",
             "/usr/local/bin/haskell-language-server-wrapper",
-            os.path.expanduser("~/.ghcup/bin/haskell-language-server-wrapper"),
-            os.path.expanduser("~/.cabal/bin/haskell-language-server-wrapper"),
-            os.path.expanduser("~/.local/bin/haskell-language-server-wrapper"),
-        ]
+            "~/.ghcup/bin/haskell-language-server-wrapper",
+            "~/.cabal/bin/haskell-language-server-wrapper",
+            "~/.local/bin/haskell-language-server-wrapper",
+            "~/.local/share/stack/programs/*/*/bin/haskell-language-server-wrapper",
+        ),
+        installation_hint="Please install it via:\n"
+        "  - GHCup: https://www.haskell.org/ghcup/\n"
+        "  - Stack: stack install haskell-language-server\n"
+        "  - Cabal: cabal install haskell-language-server\n"
+        "  - Homebrew (macOS): brew install haskell-language-server",
+    )
 
-        # Check Stack programs directory
-        stack_programs = os.path.expanduser("~/.local/share/stack/programs")
-        if os.path.exists(stack_programs):
-            try:
-                for arch_dir in os.listdir(stack_programs):
-                    arch_path = os.path.join(stack_programs, arch_dir)
-                    if os.path.isdir(arch_path):
-                        try:
-                            for ghc_dir in os.listdir(arch_path):
-                                hls_path = os.path.join(arch_path, ghc_dir, "bin", "haskell-language-server-wrapper")
-                                if os.path.isfile(hls_path) and os.access(hls_path, os.X_OK):
-                                    common_paths.append(hls_path)
-                        except (PermissionError, OSError):
-                            # Skip directories we can't read
-                            continue
-            except (PermissionError, OSError):
-                # Stack programs directory not accessible
-                pass
-
-        for path in common_paths:
-            if path and os.path.isfile(path) and os.access(path, os.X_OK):
-                return path
-
-        raise RuntimeError(
-            "haskell-language-server-wrapper is not installed or not in PATH.\n"
-            "Searched locations:\n" + "\n".join(f"  - {p}" for p in common_paths if p) + "\n"
-            "Please install HLS via:\n"
-            "  - GHCup: https://www.haskell.org/ghcup/\n"
-            "  - Stack: stack install haskell-language-server\n"
-            "  - Cabal: cabal install haskell-language-server\n"
-            "  - Homebrew (macOS): brew install haskell-language-server"
-        )
+    _IGNORED_DIRNAMES = ("dist", "dist-newstyle", ".stack-work", ".cabal-sandbox")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a HaskellLanguageServer instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        hls_executable_path = self._ensure_hls_installed()
-        log.info(f"Using haskell-language-server at: {hls_executable_path}")
+        super().__init__(config, repository_root_path, "haskell", solidlsp_settings)
 
-        # Check if there's a haskell subdirectory with Stack/Cabal project
-        haskell_subdir = os.path.join(repository_root_path, "haskell")
-        if os.path.exists(haskell_subdir) and (
-            os.path.exists(os.path.join(haskell_subdir, "stack.yaml")) or os.path.exists(os.path.join(haskell_subdir, "cabal.project"))
-        ):
-            working_dir = haskell_subdir
-            log.info(f"Using Haskell project directory: {working_dir}")
-        else:
-            working_dir = repository_root_path
+    def _find_project_directory(self) -> str:
+        """
+        :return: the subdirectory `haskell` if it contains a Stack/Cabal project and the repository's root directory otherwise
+        """
+        haskell_subdir = os.path.join(self.repository_root_path, "haskell")
+        if any(os.path.exists(os.path.join(haskell_subdir, filename)) for filename in ("stack.yaml", "cabal.project")):
+            log.info(f"Using Haskell project directory: {haskell_subdir}")
+            return haskell_subdir
+        return self.repository_root_path
 
-        # Set up environment with GHCup bin in PATH
-        env = dict(os.environ)
-        ghcup_bin = os.path.expanduser("~/.ghcup/bin")
-        if ghcup_bin not in env.get("PATH", ""):
-            env["PATH"] = f"{ghcup_bin}{os.pathsep}{env.get('PATH', '')}"
-
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=[hls_executable_path, "--lsp", "--cwd", working_dir], cwd=working_dir, env=env),
-            "haskell",
-            solidlsp_settings,
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(
+            self._custom_settings,
+            self._ls_resources_dir,
+            self.HLS_WRAPPER,
+            launch_args=["--lsp", "--cwd", self._find_project_directory()],
         )
+
+    class DependencyProvider(LanguageServerDependencyProviderSystemCommand):
+        @override
+        def create_launch_command_env(self) -> dict[str, str]:
+            # make the tools which were installed with GHCup available
+            path = os.environ.get("PATH", "")
+            ghcup_bin = os.path.expanduser("~/.ghcup/bin")
+            return {"PATH": f"{ghcup_bin}{os.pathsep}{path}"} if ghcup_bin not in path else {}
 
     def _create_base_initialize_params(self) -> dict:
         """

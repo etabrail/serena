@@ -5,19 +5,16 @@ Contains various configurations and settings specific to OCaml and Reason.
 # SPDX-License-Identifier: MIT
 
 import logging
-import os
-import platform
 import re
-import shutil
-import stat
 import subprocess
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderBaseCommand
+from solidlsp.language_servers.system_command import SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_kwargs, subprocess_run
 
@@ -30,6 +27,18 @@ class OcamlLanguageServer(SolidLanguageServer):
     Contains various configurations and settings specific to OCaml and Reason.
     """
 
+    OPAM = SystemCommand(
+        product_name="OPAM",
+        names=("opam",),
+        installation_hint="Please install OPAM from: https://opam.ocaml.org/doc/Install.html\n\n"
+        "Installation instructions:\n"
+        "  - macOS: brew install opam\n"
+        "  - Ubuntu/Debian: sudo apt install opam\n"
+        "  - Fedora: sudo dnf install opam\n"
+        "  - Windows: https://fdopen.github.io/opam-repository-mingw/installation/\n\n"
+        "After installation, initialize OPAM with: opam init",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("completionProvider",)
     _IGNORED_DIRNAMES = ("_build", "_opam", ".opam")
 
@@ -39,22 +48,6 @@ class OcamlLanguageServer(SolidLanguageServer):
 
     # Minimum LSP version for reliable cross-file references
     MIN_LSP_VERSION_FOR_CROSS_FILE_REFS: tuple[int, int, int] = (1, 23, 0)
-
-    @staticmethod
-    def _ensure_opam_installed() -> None:
-        """Ensure OPAM is installed and available."""
-        opam_path = shutil.which("opam")
-        if opam_path is None:
-            raise RuntimeError(
-                "OPAM is not installed or not in PATH.\n"
-                "Please install OPAM from: https://opam.ocaml.org/doc/Install.html\n\n"
-                "Installation instructions:\n"
-                "  - macOS: brew install opam\n"
-                "  - Ubuntu/Debian: sudo apt install opam\n"
-                "  - Fedora: sudo dnf install opam\n"
-                "  - Windows: https://fdopen.github.io/opam-repository-mingw/installation/\n\n"
-                "After installation, initialize OPAM with: opam init"
-            )
 
     @staticmethod
     def _detect_ocaml_version(repository_root_path: str) -> tuple[int, int, int]:
@@ -143,83 +136,6 @@ class OcamlLanguageServer(SolidLanguageServer):
         except FileNotFoundError as e:
             raise RuntimeError("opam not found. Please install opam:\n  https://opam.ocaml.org/doc/Install.html") from e
 
-    @staticmethod
-    def _ensure_ocaml_lsp_installed(repository_root_path: str) -> str:
-        """
-        Ensure ocaml-lsp-server is installed and return the executable path.
-        Raises RuntimeError with helpful message if not installed.
-        """
-        # Check if ocaml-lsp-server is installed
-        try:
-            result = subprocess_run(
-                ["opam", "list", "-i", "ocaml-lsp-server"],
-                check=False,
-                capture_output=True,
-                text=True,
-                cwd=repository_root_path,
-                **subprocess_kwargs(),
-            )
-            if "ocaml-lsp-server" not in result.stdout or "# No matches found" in result.stdout:
-                raise RuntimeError(
-                    "ocaml-lsp-server is not installed.\n\n"
-                    "Please install it with:\n"
-                    "  opam install ocaml-lsp-server\n\n"
-                    "Note: ocaml-lsp-server requires OCaml < 5.1 or >= 5.1.1 (OCaml 5.1.0 is not supported).\n"
-                    "If you have OCaml 5.1.0, create a new opam switch with a compatible version:\n"
-                    "  opam switch create <name> ocaml-base-compiler.4.14.2\n"
-                    "  opam switch <name>\n"
-                    "  eval $(opam env)\n"
-                    "  opam install ocaml-lsp-server\n\n"
-                    "For more information: https://github.com/ocaml/ocaml-lsp"
-                )
-            log.info("ocaml-lsp-server is installed")
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to check ocaml-lsp-server installation: {e.stderr}")
-
-        # Find the executable path
-        try:
-            if platform.system() == "Windows":
-                result = subprocess_run(
-                    ["opam", "exec", "--", "where", "ocamllsp"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    cwd=repository_root_path,
-                    **subprocess_kwargs(),
-                )
-                executable_path = result.stdout.strip().split("\n")[0]
-            else:
-                result = subprocess_run(
-                    ["opam", "exec", "--", "which", "ocamllsp"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    cwd=repository_root_path,
-                    **subprocess_kwargs(),
-                )
-                executable_path = result.stdout.strip()
-
-            if not os.path.exists(executable_path):
-                raise RuntimeError(f"ocaml-lsp-server executable not found at {executable_path}")
-
-            if platform.system() != "Windows":
-                os.chmod(executable_path, os.stat(executable_path).st_mode | stat.S_IEXEC)
-
-            return executable_path
-
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(
-                f"Failed to find ocaml-lsp-server executable.\n"
-                f"Command failed: {e.cmd}\n"
-                f"Return code: {e.returncode}\n"
-                f"Stderr: {e.stderr}\n\n"
-                "This usually means ocaml-lsp-server is not installed or not in PATH.\n"
-                "Try:\n"
-                "  1. Check opam switch: opam switch show\n"
-                "  2. Install ocaml-lsp-server: opam install ocaml-lsp-server\n"
-                "  3. Ensure opam env is activated: eval $(opam env)"
-            )
-
     @property
     def supports_cross_file_references(self) -> bool:
         """
@@ -285,35 +201,69 @@ class OcamlLanguageServer(SolidLanguageServer):
         Creates an OcamlLanguageServer instance.
         This class is not meant to be instantiated directly. Use SolidLanguageServer.create() instead.
         """
-        # Ensure dependencies are available
-        self._ensure_opam_installed()
-
-        # Detect OCaml version for feature gating
+        # detect OCaml version for feature gating
+        self.OPAM.get_path()
         self._ocaml_version = self._detect_ocaml_version(repository_root_path)
-        self._index_built = False
 
-        # Verify ocaml-lsp-server is installed (we don't need the path, just validation)
-        self._ensure_ocaml_lsp_installed(repository_root_path)
+        super().__init__(config, repository_root_path, "ocaml", solidlsp_settings)
 
-        # Detect LSP version for cross-file reference support
+        # detect the language server's version and build the index, which must exist before the language server is started.
+        # Both are required for cross-file references
         self._lsp_version = self._detect_lsp_version(repository_root_path)
+        self._index_built = self._ocaml_version >= (5, 2, 0) and self._build_ocaml_index_static(repository_root_path)
 
-        # Build OCaml index BEFORE starting server (required for cross-file refs on OCaml 5.2+)
-        if self._ocaml_version >= (5, 2, 0):
-            self._index_built = self._build_ocaml_index_static(repository_root_path)
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self.repository_root_path)
 
-        # Use opam exec to run ocamllsp - this ensures correct opam environment
-        # which is required for project-wide occurrences (cross-file references) to work
-        ocaml_lsp_cmd = ["opam", "exec", "--", "ocamllsp", "--fallback-read-dot-merlin"]
-        log.info(f"Using ocaml-lsp-server via: {' '.join(ocaml_lsp_cmd)}")
+    class DependencyProvider(LanguageServerDependencyProviderBaseCommand):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, repository_root_path: str):
+            super().__init__(custom_settings, ls_resources_dir)
+            self._repository_root_path = repository_root_path
 
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=ocaml_lsp_cmd, cwd=repository_root_path),
-            "ocaml",
-            solidlsp_settings,
-        )
+        @override
+        def _create_default_base_command(self) -> list[str]:
+            self._check_ocaml_lsp_installed(self._repository_root_path)
+
+            # Use opam exec to run ocamllsp - this ensures correct opam environment
+            # which is required for project-wide occurrences (cross-file references) to work
+            return ["opam", "exec", "--", "ocamllsp"]
+
+        @override
+        def _create_launch_command_from_base_command(self, base_command: list[str]) -> list[str]:
+            return [*base_command, "--fallback-read-dot-merlin"]
+
+        @staticmethod
+        def _check_ocaml_lsp_installed(repository_root_path: str) -> None:
+            """
+            :raises RuntimeError: if ocaml-lsp-server is not installed in the opam switch for the given directory
+            """
+            # Check if ocaml-lsp-server is installed
+            try:
+                result = subprocess_run(
+                    ["opam", "list", "-i", "ocaml-lsp-server"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    cwd=repository_root_path,
+                    **subprocess_kwargs(),
+                )
+                if "ocaml-lsp-server" not in result.stdout or "# No matches found" in result.stdout:
+                    raise RuntimeError(
+                        "ocaml-lsp-server is not installed.\n\n"
+                        "Please install it with:\n"
+                        "  opam install ocaml-lsp-server\n\n"
+                        "Note: ocaml-lsp-server requires OCaml < 5.1 or >= 5.1.1 (OCaml 5.1.0 is not supported).\n"
+                        "If you have OCaml 5.1.0, create a new opam switch with a compatible version:\n"
+                        "  opam switch create <name> ocaml-base-compiler.4.14.2\n"
+                        "  opam switch <name>\n"
+                        "  eval $(opam env)\n"
+                        "  opam install ocaml-lsp-server\n\n"
+                        "For more information: https://github.com/ocaml/ocaml-lsp"
+                    )
+                log.info("ocaml-lsp-server is installed")
+            except subprocess.CalledProcessError as e:
+                raise RuntimeError(f"Failed to check ocaml-lsp-server installation: {e.stderr}")
 
     def _create_base_initialize_params(self) -> dict:
         """

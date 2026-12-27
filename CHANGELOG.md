@@ -77,6 +77,15 @@ Status of the `main` branch. Changes prior to the next official version change w
       synchronisation is disabled for the LSP backend
 
 * Language Servers:
+  - The launch command of every language server is now created by a dependency provider, and commands which users install themselves
+    are defined once per language server (`SystemCommand`).
+    - The settings `ls_path`, `ls_base_cmd`, `ls_args` and `ls_extra_args` now work for 22 further language servers, namely for `al`,
+      `crystal`, `csharp_omnisharp`, `elixir`, `fsharp`, `go`, `groovy`, `haskell`, `julia`, `msl`, `ocaml`, `pascal`, `perl`, `powershell`,
+      `python_jedi`, `r`, `rego`, `ruby`, `ruby_solargraph`, `scala`, `swift` and `zig`.
+    - Missing commands are now consistently reported along with an installation hint, e.g. `jedi-language-server`.
+    - `elixir`: Expert is now downloaded into a directory which includes its version, i.e. it is downloaded once more after the update.
+    - Breaking (Python API): the parameter `process_launch_info` of `SolidLanguageServer` was removed.
+      Subclasses must implement `_create_dependency_provider`, and `ProcessLaunchInfo.cmd` must be a list.
   - The settings which language servers request or are notified of at runtime are now defined in one place per language server
     (`_create_workspace_configuration`), and the respective messages are handled once, for all language servers.
     - Fix: the settings for `lua` never took effect, e.g. diagnostics reported the known globals (`vim`, `describe` etc.) as undefined.

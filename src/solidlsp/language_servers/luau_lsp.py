@@ -173,7 +173,7 @@ class LuauLanguageServer(SolidLanguageServer):
         return security_level
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "luau", solidlsp_settings)
+        super().__init__(config, repository_root_path, "luau", solidlsp_settings)
         self.server_ready = threading.Event()
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

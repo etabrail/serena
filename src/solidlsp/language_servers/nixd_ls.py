@@ -355,7 +355,7 @@ class NixLanguageServer(SolidLanguageServer):
         custom_settings = solidlsp_settings.get_ls_specific_settings(config.ls_id)
         self._nixd_settings = self._load_nixd_settings(custom_settings)
 
-        super().__init__(config, repository_root_path, None, "nix", solidlsp_settings)
+        super().__init__(config, repository_root_path, "nix", solidlsp_settings)
         self.request_id = 0
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

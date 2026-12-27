@@ -186,7 +186,7 @@ class FortranLanguageServer(SolidLanguageServer):
         return DocumentSymbols(fixed_root_symbols)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "fortran", solidlsp_settings)
+        super().__init__(config, repository_root_path, "fortran", solidlsp_settings)
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         return LanguageServerDependencyProviderUvx(

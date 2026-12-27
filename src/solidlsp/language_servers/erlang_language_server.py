@@ -72,7 +72,6 @@ class ErlangLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "erlang",
             solidlsp_settings,
             # bumped from the implicit 1 used while Erlang was served by the archived erlang_ls:

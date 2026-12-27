@@ -3,43 +3,21 @@
 import logging
 import os
 import pathlib
-import shutil
-import stat
 import threading
 from collections.abc import Hashable
 from typing import Any
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.release import LanguageServerDependencyProviderRelease, Release, ReleaseAsset
+from solidlsp.language_servers.system_command import SystemCommand
 from solidlsp.ls import RawDocumentSymbol, SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.ls_utils import FileUtils, PlatformId, PlatformUtils
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_utils import PlatformId
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.subprocess_util import subprocess_run
-
-from ..common import RuntimeDependency
 
 log = logging.getLogger(__name__)
-
-EXPERT_VERSION = "v0.1.10"
-EXPERT_ALLOWED_HOSTS = (
-    "github.com",
-    "release-assets.githubusercontent.com",
-    "objects.githubusercontent.com",
-)
-# SHA256 checksums of previously pinned Expert binaries (v0.1.0-rc.6) that are known to be broken
-# (document_symbols and definition requests crash). Existing installs matching one of these are removed
-# so that the currently pinned version is downloaded instead.
-EXPERT_OUTDATED_SHA256S = frozenset(
-    {
-        "643a492ff972246668b0ca356a84c3d0a0f5feeae0ab5dc1b9a126876ed460e4",  # v0.1.0-rc.6 linux_amd64
-        "d8b830bdaa8991d7ebf255dacbb3674f3ea335c87d0bfba4b7f907ded4a8f014",  # v0.1.0-rc.6 linux_arm64
-        "964f316f1633090b33aab392b6b85fb778c5fb3c0db862671424458da34b1d4d",  # v0.1.0-rc.6 darwin_amd64
-        "5fb5be151baedd635d99835cf3f9986afc9af6ae7b07bd001a1962f4298e45da",  # v0.1.0-rc.6 darwin_arm64
-        "babee77d2653679021600b99c68d984d4463290cb221e0fc0d1093b3afdeb3b0",  # v0.1.0-rc.6 windows_amd64
-    }
-)
 
 
 class ElixirTools(SolidLanguageServer):
@@ -50,6 +28,27 @@ class ElixirTools(SolidLanguageServer):
         - expert_version: Override the pinned Expert version downloaded by Serena
           (default: the bundled Serena version).
     """
+
+    ELIXIR = SystemCommand(
+        product_name="Elixir",
+        names=("elixir",),
+        check_args=("--version",),
+        installation_hint="Please install Elixir from https://elixir-lang.org/install.html and make sure that it is in your PATH.",
+    )
+    RELEASE = Release(
+        program_name="Expert",
+        default_version="v0.1.10",
+        base_url="https://github.com/elixir-lang/expert/releases/download/{version}",
+        assets={
+            PlatformId.LINUX_x64: ReleaseAsset("expert_linux_amd64", "expert_linux_amd64"),
+            PlatformId.LINUX_arm64: ReleaseAsset("expert_linux_arm64", "expert_linux_arm64"),
+            PlatformId.OSX_x64: ReleaseAsset("expert_darwin_amd64", "expert_darwin_amd64"),
+            PlatformId.OSX_arm64: ReleaseAsset("expert_darwin_arm64", "expert_darwin_arm64"),
+            PlatformId.WIN_x64: ReleaseAsset("expert_windows_amd64.exe", "expert_windows_amd64.exe"),
+        },
+        install_dir_name="expert-{version}",
+        installation_hint="See https://github.com/elixir-lang/expert for more details.",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
     _IGNORED_DIRNAMES = (
@@ -88,173 +87,33 @@ class ElixirTools(SolidLanguageServer):
             root_path=root_path,
         )
 
-    @classmethod
-    def _get_elixir_version(cls) -> str | None:
-        """Get the installed Elixir version or None if not found."""
-        try:
-            command = ["cmd.exe", "/d", "/c", "elixir", "--version"] if os.name == "nt" else ["elixir", "--version"]
-            result = subprocess_run(command, capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @classmethod
-    def _remove_outdated_expert_install(cls, expert_dir: str, executable_path: str) -> None:
-        """
-        Remove a previously downloaded Expert install if it is a known outdated version,
-        such that the currently pinned version is downloaded instead.
-        """
-        if not os.path.exists(executable_path):
-            return
-        installed_sha256 = FileUtils.calculate_sha256(os.path.realpath(executable_path))
-        if installed_sha256 in EXPERT_OUTDATED_SHA256S:
-            log.warning(
-                f"Found outdated Expert binary at {executable_path} (sha256={installed_sha256}); "
-                f"removing {expert_dir} so that Expert {EXPERT_VERSION} is downloaded"
-            )
-            shutil.rmtree(expert_dir)
-
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> str:
-        """
-        Setup runtime dependencies for Expert.
-        Downloads the Expert binary for the current platform and returns the path to the executable.
-        """
-        elixir_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.ELIXIR)
-        expert_version = elixir_settings.get("expert_version", EXPERT_VERSION)
-        # Check if Elixir is available first
-        elixir_version = cls._get_elixir_version()
-        if not elixir_version:
-            raise RuntimeError(
-                "Elixir is not installed. Please install Elixir from https://elixir-lang.org/install.html and make sure it is added to your PATH."
-            )
-
-        log.info(f"Found Elixir: {elixir_version}")
-
-        # First, check if expert is already in PATH (user may have installed it manually)
-        expert_in_path = shutil.which("expert")
-        if expert_in_path:
-            log.info(f"Found Expert in PATH: {expert_in_path}")
-            return expert_in_path
-
-        platform_id = PlatformUtils.get_platform_id()
-        expert_dirname = "expert" if expert_version == EXPERT_VERSION else f"expert-{expert_version}"
-        expert_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), expert_dirname)
-
-        # Define runtime dependencies inline
-        runtime_deps = {
-            PlatformId.LINUX_x64: RuntimeDependency(
-                id="expert_linux_amd64",
-                platform_id="linux-x64",
-                url=f"https://github.com/elixir-lang/expert/releases/download/{expert_version}/expert_linux_amd64",
-                archive_type="binary",
-                binary_name="expert_linux_amd64",
-                extract_path="expert",
-                sha256="af29d5270503263139f10fccb597430feb0c510da48386821b176fbfdfe33f8d" if expert_version == EXPERT_VERSION else None,
-                allowed_hosts=EXPERT_ALLOWED_HOSTS,
-            ),
-            PlatformId.LINUX_arm64: RuntimeDependency(
-                id="expert_linux_arm64",
-                platform_id="linux-arm64",
-                url=f"https://github.com/elixir-lang/expert/releases/download/{expert_version}/expert_linux_arm64",
-                archive_type="binary",
-                binary_name="expert_linux_arm64",
-                extract_path="expert",
-                sha256="eaac1a779dc8319099576edcd0c43dde3a383abf2e75ccd6989cdabf3900cd9b" if expert_version == EXPERT_VERSION else None,
-                allowed_hosts=EXPERT_ALLOWED_HOSTS,
-            ),
-            PlatformId.OSX_x64: RuntimeDependency(
-                id="expert_darwin_amd64",
-                platform_id="osx-x64",
-                url=f"https://github.com/elixir-lang/expert/releases/download/{expert_version}/expert_darwin_amd64",
-                archive_type="binary",
-                binary_name="expert_darwin_amd64",
-                extract_path="expert",
-                sha256="5cb885b7e83e73c9c8fc16c27f398391311629113a0a6e26134e5ae4b7005035" if expert_version == EXPERT_VERSION else None,
-                allowed_hosts=EXPERT_ALLOWED_HOSTS,
-            ),
-            PlatformId.OSX_arm64: RuntimeDependency(
-                id="expert_darwin_arm64",
-                platform_id="osx-arm64",
-                url=f"https://github.com/elixir-lang/expert/releases/download/{expert_version}/expert_darwin_arm64",
-                archive_type="binary",
-                binary_name="expert_darwin_arm64",
-                extract_path="expert",
-                sha256="992a7c6c0ad062667d6518ca378c62fe3a465d3f57350d5123028741195f1e1a" if expert_version == EXPERT_VERSION else None,
-                allowed_hosts=EXPERT_ALLOWED_HOSTS,
-            ),
-            PlatformId.WIN_x64: RuntimeDependency(
-                id="expert_windows_amd64",
-                platform_id="win-x64",
-                url=f"https://github.com/elixir-lang/expert/releases/download/{expert_version}/expert_windows_amd64.exe",
-                archive_type="binary",
-                binary_name="expert_windows_amd64.exe",
-                extract_path="expert.exe",
-                sha256="163cb83a75316d77068fd1d00eb43e113dd2bb2d417af48d3e5374f6763a5880" if expert_version == EXPERT_VERSION else None,
-                allowed_hosts=EXPERT_ALLOWED_HOSTS,
-            ),
-        }
-
-        if platform_id not in runtime_deps:
-            raise RuntimeError(f"Platform {platform_id} is not supported for Expert")
-        dependency = runtime_deps[platform_id]
-        # On Windows, use .exe extension
-        executable_name = "expert.exe" if platform_id.value.startswith("win") else "expert"
-        executable_path = os.path.join(expert_dir, executable_name)
-        assert dependency.binary_name is not None
-        binary_path = os.path.join(expert_dir, dependency.binary_name)
-
-        # Only the pinned default version is checked; an explicitly configured expert_version is left alone
-        if expert_version == EXPERT_VERSION:
-            cls._remove_outdated_expert_install(expert_dir, executable_path)
-
-        if not os.path.exists(executable_path):
-            log.info(f"Downloading Expert binary from {dependency.url}")
-            assert dependency.url is not None
-            FileUtils.download_file_verified(
-                dependency.url,
-                binary_path,
-                expected_sha256=dependency.sha256,
-                allowed_hosts=dependency.allowed_hosts,
-            )
-
-            # Make the binary executable on Unix-like systems
-            if not platform_id.value.startswith("win"):
-                os.chmod(binary_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-
-            # Create a symlink with the expected name on Unix-like systems
-            if binary_path != executable_path and not platform_id.value.startswith("win"):
-                if os.path.exists(executable_path):
-                    os.remove(executable_path)
-                os.symlink(os.path.basename(binary_path), executable_path)
-
-            # normalizing the executable name on Windows
-            if binary_path != executable_path and platform_id.value.startswith("win"):
-                shutil.copy2(binary_path, executable_path)
-
-        assert os.path.exists(executable_path), f"Expert executable not found at {executable_path}"
-
-        log.info(f"Expert binary ready at: {executable_path}")
-        return executable_path
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        expert_executable_path = self._setup_runtime_dependencies(config, solidlsp_settings)
-
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=[expert_executable_path, "--stdio"], cwd=repository_root_path),
-            "elixir",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "elixir", solidlsp_settings)
         self.server_ready = threading.Event()
-        self.request_id = 0
         self._building_project = False
 
         # Set generous timeout for Expert which can be slow to initialize and respond
         self.set_request_timeout(180.0)
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+
+    class DependencyProvider(LanguageServerDependencyProviderRelease):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
+            super().__init__(
+                custom_settings,
+                ls_resources_dir,
+                ElixirTools.RELEASE,
+                version_setting_key="expert_version",
+                launch_args=["--stdio"],
+                system_command="expert",
+            )
+
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            ElixirTools.ELIXIR.get_path()
+            return super()._get_or_install_core_dependency()
 
     @override
     def _document_symbols_cache_fingerprint(self) -> Hashable:

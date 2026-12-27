@@ -10,11 +10,11 @@ import time
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import FilenameMatcher, LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.subprocess_util import subprocess_run
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
 log = logging.getLogger(__name__)
@@ -40,6 +40,19 @@ class PerlLanguageServer(SolidLanguageServer):
           ``[".git", ".svn", "blib", "local", ".carton", "vendor", "_build", "cover_db"]``.
     """
 
+    PERL = SystemCommand(
+        product_name="Perl",
+        names=("perl",),
+        check_args=("-v",),
+        installation_hint="Please install Perl from https://www.perl.org/get.html and make sure that it is in your PATH.",
+    )
+    LANGUAGE_SERVER_MODULE = SystemCommand(
+        product_name="The Perl module Perl::LanguageServer",
+        names=PERL.names,
+        check_args=("-MPerl::LanguageServer", "-e", "print $Perl::LanguageServer::VERSION"),
+        installation_hint="Please install it with: cpanm Perl::LanguageServer (see https://metacpan.org/pod/Perl::LanguageServer)",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "referencesProvider")
     _IGNORED_DIRNAMES = (
         "blib",  # build library directory
@@ -49,55 +62,6 @@ class PerlLanguageServer(SolidLanguageServer):
         "_build",  # Module::Build output
         "cover_db",
     )
-
-    @staticmethod
-    def _get_perl_version() -> str | None:
-        """Get the installed Perl version or None if not found."""
-        try:
-            result = subprocess_run(["perl", "-v"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @staticmethod
-    def _get_perl_language_server_version() -> str | None:
-        """Get the installed Perl::LanguageServer version or None if not found."""
-        try:
-            result = subprocess_run(
-                ["perl", "-MPerl::LanguageServer", "-e", "print $Perl::LanguageServer::VERSION"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @classmethod
-    def _setup_runtime_dependencies(cls) -> str:
-        """
-        Check if required Perl runtime dependencies are available.
-        Raises RuntimeError with helpful message if dependencies are missing.
-        """
-        perl_version = cls._get_perl_version()
-        if not perl_version:
-            raise RuntimeError(
-                "Perl is not installed. Please install Perl from https://www.perl.org/get.html and make sure it is added to your PATH."
-            )
-
-        perl_ls_version = cls._get_perl_language_server_version()
-        if not perl_ls_version:
-            raise RuntimeError(
-                "Found a Perl version but Perl::LanguageServer is not installed.\n"
-                "Please install Perl::LanguageServer: cpanm Perl::LanguageServer\n"
-                "See: https://metacpan.org/pod/Perl::LanguageServer"
-            )
-
-        return "perl -MPerl::LanguageServer -e 'Perl::LanguageServer::run'"
 
     @staticmethod
     def _resolve_filter_settings(solidlsp_settings: SolidLSPSettings) -> tuple[list[str], list[str]]:
@@ -119,17 +83,21 @@ class PerlLanguageServer(SolidLanguageServer):
         target_matcher.add_extensions(*file_filter)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        # Setup runtime dependencies before initializing
-        perl_ls_cmd = self._setup_runtime_dependencies()
-
-        super().__init__(
-            config, repository_root_path, ProcessLaunchInfo(cmd=perl_ls_cmd, cwd=repository_root_path), "perl", solidlsp_settings
-        )
-        self.request_id = 0
+        super().__init__(config, repository_root_path, "perl", solidlsp_settings)
         self._file_filter, self._ignore_dirs = self._resolve_filter_settings(solidlsp_settings)
         # Sync Serena's source-file matcher with the configured extensions so find_symbol and the
         # language server agree on which files are Perl sources (see #1449).
         self._sync_source_fn_matcher(self._file_filter, matcher=self.get_source_fn_matcher())
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(
+            self._custom_settings,
+            self._ls_resources_dir,
+            self.LANGUAGE_SERVER_MODULE,
+            launch_args=["-MPerl::LanguageServer", "-e", "Perl::LanguageServer::run"],
+            prerequisites=[self.PERL],
+        )
 
     def _create_base_initialize_params(self) -> dict:
         """

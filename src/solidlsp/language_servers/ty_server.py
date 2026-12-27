@@ -55,7 +55,6 @@ class TyLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             str(config.ls_id),
             solidlsp_settings,
         )

@@ -12,10 +12,10 @@ from typing import Any
 
 import pytest
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_exceptions import SolidLSPException
-from solidlsp.ls_process import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
@@ -65,6 +65,15 @@ while True:
 """
 
 
+class _FixedCommandProvider(LanguageServerDependencyProvider):
+    def __init__(self, command: list[str]):
+        super().__init__(SolidLSPSettings.CustomLSSettings({}), ls_resources_dir="")
+        self._command = command
+
+    def create_launch_command(self) -> list[str]:
+        return self._command
+
+
 class _MinimalLanguageServer(SolidLanguageServer):
     """
     Requires definitions, expects references and is ready as soon as the server has processed the client's replies to its requests.
@@ -76,16 +85,19 @@ class _MinimalLanguageServer(SolidLanguageServer):
     def __init__(self, project_path: Path, initialize_result: Any):
         script_path = project_path / "server.py"
         script_path.write_text(_SERVER_SCRIPT, encoding="utf-8")
+        self._command = [sys.executable, str(script_path), json.dumps(initialize_result)]
         super().__init__(
             LanguageServerConfig(ls_id=LanguageServerId.PYTHON),
             str(project_path),
-            ProcessLaunchInfo(cmd=[sys.executable, str(script_path), json.dumps(initialize_result)], cwd=str(project_path)),
             "python",
             SolidLSPSettings(solidlsp_dir=str(project_path / "solidlsp"), project_data_path=str(project_path / "data")),
         )
         self.set_request_timeout(30)
         self._replies_received = threading.Event()
         self.client_replies: dict | None = None
+
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return _FixedCommandProvider(self._command)
 
     def _create_base_initialize_params(self) -> dict:
         return {"capabilities": {}}

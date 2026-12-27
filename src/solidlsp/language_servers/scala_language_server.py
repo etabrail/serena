@@ -12,11 +12,13 @@ from enum import Enum
 import psutil
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
+from solidlsp.language_servers.system_command import SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PlatformUtils
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -261,8 +263,6 @@ def _get_scala_settings(solidlsp_settings: SolidLSPSettings) -> dict[str, object
     Extract Scala-specific settings with defaults applied.
 
     Returns a dictionary with keys:
-        - metals_version: str
-        - client_name: str
         - on_stale_lock: StaleLockMode
         - log_multi_instance_notice: bool
         - auto_import_build: bool
@@ -276,8 +276,6 @@ def _get_scala_settings(solidlsp_settings: SolidLSPSettings) -> dict[str, object
     from solidlsp.ls_config import LanguageServerId
 
     defaults: dict[str, object] = {
-        "metals_version": DEFAULT_METALS_VERSION,
-        "client_name": DEFAULT_CLIENT_NAME,
         "on_stale_lock": StaleLockMode.AUTO_CLEAN,
         "log_multi_instance_notice": DEFAULT_LOG_MULTI_INSTANCE_NOTICE,
         "auto_import_build": DEFAULT_AUTO_IMPORT_BUILD,
@@ -303,8 +301,6 @@ def _get_scala_settings(solidlsp_settings: SolidLSPSettings) -> dict[str, object
         on_stale_lock = StaleLockMode.AUTO_CLEAN
 
     return {
-        "metals_version": scala_settings.get("metals_version", DEFAULT_METALS_VERSION),
-        "client_name": scala_settings.get("client_name", DEFAULT_CLIENT_NAME),
         "on_stale_lock": on_stale_lock,
         "log_multi_instance_notice": scala_settings.get("log_multi_instance_notice", DEFAULT_LOG_MULTI_INSTANCE_NOTICE),
         "auto_import_build": scala_settings.get("auto_import_build", DEFAULT_AUTO_IMPORT_BUILD),
@@ -383,6 +379,10 @@ class ScalaLanguageServer(SolidLanguageServer):
 
     _IGNORED_DIRNAMES = (".bloop", ".metals", "target")
 
+    JAVA = SystemCommand(
+        product_name="Java", names=("java",), installation_hint="Please install a JDK and make sure that `java` is in your PATH."
+    )
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         """
         Creates a ScalaLanguageServer instance. This class is not meant to be instantiated directly.
@@ -402,14 +402,11 @@ class ScalaLanguageServer(SolidLanguageServer):
         self._indexing_quiet_period: float = settings["indexing_quiet_period"]  # type: ignore[assignment]
         self._terminate_bloop_on_stop: bool = settings["terminate_bloop_on_stop"]  # type: ignore[assignment]
 
-        scala_lsp_executable_path = self._setup_runtime_dependencies(config, solidlsp_settings)
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=scala_lsp_executable_path, cwd=repository_root_path),
-            "scala",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "scala", solidlsp_settings)
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
     @staticmethod
     def _resolve_build_roots(repository_root_path: str, solidlsp_settings: SolidLSPSettings) -> list[str]:
@@ -576,74 +573,75 @@ class ScalaLanguageServer(SolidLanguageServer):
             elif on_stale_lock == StaleLockMode.FAIL:
                 raise MetalsStaleLockError(lock_path_str)
 
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
-        """
-        Setup runtime dependencies for Scala Language Server and return the command to start the server.
-        """
-        assert shutil.which("java") is not None, "JDK is not installed or not in PATH."
+    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            ScalaLanguageServer.JAVA.get_path()
 
-        # Check if metals is available globally in PATH
-        global_metals = shutil.which("metals")
-        if global_metals:
-            log.info(f"Found metals in PATH: {global_metals}")
-            return [global_metals]
+            # use existing installation if available
+            global_metals = shutil.which("metals")
+            if global_metals:
+                log.info(f"Found metals in PATH: {global_metals}")
+                return global_metals
 
-        # Get settings using the shared helper function
-        settings = _get_scala_settings(solidlsp_settings)
-        metals_version: str = settings["metals_version"]  # type: ignore[assignment]
-        client_name: str = settings["client_name"]  # type: ignore[assignment]
+            # bootstrap metals if necessary
+            metals_version = self._custom_settings.get("metals_version", DEFAULT_METALS_VERSION)
+            client_name = self._custom_settings.get("client_name", DEFAULT_CLIENT_NAME)
+            metals_home = os.path.join(self._ls_resources_dir, "metals-lsp")
+            os.makedirs(metals_home, exist_ok=True)
+            metals_executable = os.path.join(metals_home, metals_version, "metals")
 
-        metals_home = os.path.join(cls.ls_resources_dir(solidlsp_settings), "metals-lsp")
-        os.makedirs(metals_home, exist_ok=True)
-        metals_executable = os.path.join(metals_home, metals_version, "metals")
-
-        if not os.path.exists(metals_executable):
-            coursier_command_path = shutil.which("coursier")
-            cs_command_path = shutil.which("cs")
-            assert cs_command_path is not None or coursier_command_path is not None, "coursier is not installed or not in PATH."
-
-            if not cs_command_path:
-                assert coursier_command_path is not None
-                log.info("'cs' command not found. Trying to install it using 'coursier'.")
-                try:
-                    log.info("Running 'coursier setup --yes' to install 'cs'...")
-                    subprocess_run([coursier_command_path, "setup", "--yes"], check=True, capture_output=True, text=True)
-                except subprocess.CalledProcessError as e:
-                    raise RuntimeError(f"Failed to set up 'cs' command with 'coursier setup'. Stderr: {e.stderr}")
-
+            if not os.path.exists(metals_executable):
+                coursier_command_path = shutil.which("coursier")
                 cs_command_path = shutil.which("cs")
-                if not cs_command_path:
-                    raise RuntimeError(
-                        "'cs' command not found after running 'coursier setup'. Please check your PATH or install it manually."
-                    )
-                log.info("'cs' command installed successfully.")
+                if cs_command_path is None and coursier_command_path is None:
+                    raise SolidLSPException("Coursier is not installed or not in PATH. See https://get-coursier.io/docs/cli-installation")
 
-            log.info(f"metals executable not found at {metals_executable}, bootstrapping...")
-            os.makedirs(os.path.join(metals_home, metals_version), exist_ok=True)
-            artifact = f"org.scalameta:metals_2.13:{metals_version}"
-            cmd = [
-                cs_command_path,
-                "bootstrap",
-                "--java-opt",
-                "-XX:+UseG1GC",
-                "--java-opt",
-                "-XX:+UseStringDeduplication",
-                "--java-opt",
-                "-Xss4m",
-                "--java-opt",
-                "-Xms100m",
-                "--java-opt",
-                f"-Dmetals.client={client_name}",
-                artifact,
-                "-o",
-                metals_executable,
-                "-f",
-            ]
-            log.info("Bootstrapping metals...")
-            subprocess_run(cmd, cwd=metals_home, check=True, capture_output=False)
-            log.info("Bootstrapping metals finished.")
-        return [metals_executable]
+                if not cs_command_path:
+                    assert coursier_command_path is not None
+                    log.info("'cs' command not found. Trying to install it using 'coursier'.")
+                    try:
+                        log.info("Running 'coursier setup --yes' to install 'cs'...")
+                        subprocess_run([coursier_command_path, "setup", "--yes"], check=True, capture_output=True, text=True)
+                    except subprocess.CalledProcessError as e:
+                        raise RuntimeError(f"Failed to set up 'cs' command with 'coursier setup'. Stderr: {e.stderr}")
+
+                    cs_command_path = shutil.which("cs")
+                    if not cs_command_path:
+                        raise RuntimeError(
+                            "'cs' command not found after running 'coursier setup'. Please check your PATH or install it manually."
+                        )
+                    log.info("'cs' command installed successfully.")
+
+                log.info(f"metals executable not found at {metals_executable}, bootstrapping...")
+                os.makedirs(os.path.join(metals_home, metals_version), exist_ok=True)
+                artifact = f"org.scalameta:metals_2.13:{metals_version}"
+                cmd = [
+                    cs_command_path,
+                    "bootstrap",
+                    "--java-opt",
+                    "-XX:+UseG1GC",
+                    "--java-opt",
+                    "-XX:+UseStringDeduplication",
+                    "--java-opt",
+                    "-Xss4m",
+                    "--java-opt",
+                    "-Xms100m",
+                    "--java-opt",
+                    f"-Dmetals.client={client_name}",
+                    artifact,
+                    "-o",
+                    metals_executable,
+                    "-f",
+                ]
+                log.info("Bootstrapping metals...")
+                subprocess_run(cmd, cwd=metals_home, check=True, capture_output=False)
+                log.info("Bootstrapping metals finished.")
+            return metals_executable
+
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            return [core_path]
 
     def _create_base_initialize_params(self) -> dict:
         """

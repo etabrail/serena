@@ -3,16 +3,17 @@ Provides Groovy specific instantiation of the LanguageServer class. Contains var
 """
 # SPDX-License-Identifier: MIT
 
-import dataclasses
 import logging
 import os
 import shlex
-from typing import cast
 
+from overrides import override
+
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls import SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import FileUtils, PlatformUtils
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -48,16 +49,14 @@ def _vscode_java_sha(version: str, platform_key: str) -> str | None:
     return None
 
 
-@dataclasses.dataclass
-class GroovyRuntimeDependencyPaths:
-    """
-    Stores the paths to the runtime dependencies of Groovy Language Server
-    """
-
-    java_path: str
-    java_home_path: str
-    ls_jar_path: str
-    groovy_home_path: str | None = None
+_BUNDLED_JRE_BY_PLATFORM = {
+    "win-x64": ("win32-x64", "21.0.7-win32-x86_64"),
+    "linux-x64": ("linux-x64", "21.0.7-linux-x86_64"),
+    "linux-arm64": ("linux-arm64", "21.0.7-linux-aarch64"),
+    "osx-x64": ("darwin-x64", "21.0.7-macosx-x86_64"),
+    "osx-arm64": ("darwin-arm64", "21.0.7-macosx-aarch64"),
+}
+"""maps each supported platform to its name in the vscode-java release and to the directory of the JRE therein"""
 
 
 class GroovyLanguageServer(SolidLanguageServer):
@@ -88,172 +87,93 @@ class GroovyLanguageServer(SolidLanguageServer):
         """
         Creates a Groovy Language Server instance. This class is not meant to be instantiated directly. Use LanguageServer.create() instead.
         """
-        runtime_dependency_paths = self._setup_runtime_dependencies(solidlsp_settings)
-        self.runtime_dependency_paths = runtime_dependency_paths
+        super().__init__(config, repository_root_path, "groovy", solidlsp_settings)
 
-        # Get jar options from configuration
-        ls_jar_options = []
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
-        if solidlsp_settings.ls_specific_settings:
-            groovy_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.GROOVY)
-            jar_options_str = groovy_settings.get("ls_jar_options", "")
-            if jar_options_str:
-                ls_jar_options = shlex.split(jar_options_str)
-                log.info(f"Using Groovy LS JAR options from configuration: {jar_options_str}")
+    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str):
+            super().__init__(custom_settings, ls_resources_dir)
+            self._java_home_path: str | None = None
+            """the home directory of the Java installation with which the language server is launched (if already determined)"""
 
-        # Create command to execute the Groovy Language Server
-        cmd = [self.runtime_dependency_paths.java_path, "-jar", self.runtime_dependency_paths.ls_jar_path]
-        cmd.extend(ls_jar_options)
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            ls_jar_path = self._custom_settings.get("ls_jar_path")
+            if not ls_jar_path or not os.path.exists(ls_jar_path):
+                raise SolidLSPException(
+                    "Groovy Language Server JAR not found. To use Groovy language support:\n"
+                    "Set 'ls_jar_path' in groovy settings in serena_config.yml:\n"
+                    "   ls_specific_settings:\n"
+                    "     groovy:\n"
+                    "       ls_jar_path: '/path/to/groovy-language-server.jar'\n"
+                    "   Ensure the JAR file is available at the configured path\n"
+                )
+            log.info(f"Using Groovy LS JAR from configuration: {ls_jar_path}")
+            return ls_jar_path
 
-        # Set environment variables including JAVA_HOME
-        proc_env = {"JAVA_HOME": self.runtime_dependency_paths.java_home_path}
-
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=cmd, env=proc_env, cwd=repository_root_path),
-            "groovy",
-            solidlsp_settings,
-        )
-
-        log.info(f"Starting Groovy Language Server with jar options: {ls_jar_options}")
-
-    @classmethod
-    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> GroovyRuntimeDependencyPaths:
-        """
-        Setup runtime dependencies for Groovy Language Server and return paths.
-        """
-        platform_id = PlatformUtils.get_platform_id()
-        groovy_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.GROOVY)
-        vscode_java_version = groovy_settings.get("vscode_java_version", DEFAULT_VSCODE_JAVA_VERSION)
-        vscode_java_tag = f"v{vscode_java_version.rsplit('-', 1)[0]}"
-
-        # Verify platform support
-        assert platform_id.value.startswith("win-") or platform_id.value.startswith("linux-") or platform_id.value.startswith("osx-"), (
-            "Only Windows, Linux and macOS platforms are supported for Groovy in multilspy at the moment"
-        )
-
-        # Check if user specified custom Java home path
-        java_home_path = None
-        java_path = None
-
-        if solidlsp_settings and solidlsp_settings.ls_specific_settings:
-            groovy_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.GROOVY)
-            custom_java_home = groovy_settings.get("ls_java_home_path")
-            if custom_java_home:
-                log.info(f"Using custom Java home path from configuration: {custom_java_home}")
-                java_home_path = custom_java_home
-
-                # Determine java executable path based on platform
-                if platform_id.value.startswith("win-"):
-                    java_path = os.path.join(java_home_path, "bin", "java.exe")
-                else:
-                    java_path = os.path.join(java_home_path, "bin", "java")
-
-        # If no custom Java home path, download and use bundled Java
-        if java_home_path is None:
-            # Runtime dependency information
-            runtime_dependencies = {
-                "java": {
-                    "win-x64": {
-                        "url": f"https://github.com/redhat-developer/vscode-java/releases/download/{vscode_java_tag}/java-win32-x64-{vscode_java_version}.vsix",
-                        "archiveType": "zip",
-                        "java_home_path": "extension/jre/21.0.7-win32-x86_64",
-                        "java_path": "extension/jre/21.0.7-win32-x86_64/bin/java.exe",
-                        "sha256": _vscode_java_sha(vscode_java_version, "win-x64"),
-                    },
-                    "linux-x64": {
-                        "url": f"https://github.com/redhat-developer/vscode-java/releases/download/{vscode_java_tag}/java-linux-x64-{vscode_java_version}.vsix",
-                        "archiveType": "zip",
-                        "java_home_path": "extension/jre/21.0.7-linux-x86_64",
-                        "java_path": "extension/jre/21.0.7-linux-x86_64/bin/java",
-                        "sha256": _vscode_java_sha(vscode_java_version, "linux-x64"),
-                    },
-                    "linux-arm64": {
-                        "url": f"https://github.com/redhat-developer/vscode-java/releases/download/{vscode_java_tag}/java-linux-arm64-{vscode_java_version}.vsix",
-                        "archiveType": "zip",
-                        "java_home_path": "extension/jre/21.0.7-linux-aarch64",
-                        "java_path": "extension/jre/21.0.7-linux-aarch64/bin/java",
-                        "sha256": _vscode_java_sha(vscode_java_version, "linux-arm64"),
-                    },
-                    "osx-x64": {
-                        "url": f"https://github.com/redhat-developer/vscode-java/releases/download/{vscode_java_tag}/java-darwin-x64-{vscode_java_version}.vsix",
-                        "archiveType": "zip",
-                        "java_home_path": "extension/jre/21.0.7-macosx-x86_64",
-                        "java_path": "extension/jre/21.0.7-macosx-x86_64/bin/java",
-                        "sha256": _vscode_java_sha(vscode_java_version, "osx-x64"),
-                    },
-                    "osx-arm64": {
-                        "url": f"https://github.com/redhat-developer/vscode-java/releases/download/{vscode_java_tag}/java-darwin-arm64-{vscode_java_version}.vsix",
-                        "archiveType": "zip",
-                        "java_home_path": "extension/jre/21.0.7-macosx-aarch64",
-                        "java_path": "extension/jre/21.0.7-macosx-aarch64/bin/java",
-                        "sha256": _vscode_java_sha(vscode_java_version, "osx-arm64"),
-                    },
-                },
-            }
-
-            java_dependency = runtime_dependencies["java"][platform_id.value]
-            java_home_relative_path = java_dependency["java_home_path"]
-            java_relative_path = java_dependency["java_path"]
-            java_download_url = java_dependency["url"]
-            java_archive_type = cast(FileUtils.ArchiveType, java_dependency["archiveType"])
-            assert java_home_relative_path is not None
-            assert java_relative_path is not None
-            assert java_download_url is not None
-            assert java_archive_type is not None
-
-            static_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), "groovy_language_server")
-            os.makedirs(static_dir, exist_ok=True)
-
-            # legacy unversioned "java" dir reserved for INITIAL; every other version goes into a versioned subdir
-            java_dirname = "java" if vscode_java_version == INITIAL_VSCODE_JAVA_VERSION else f"java-{vscode_java_version}"
-            java_dir = os.path.join(static_dir, java_dirname)
-            os.makedirs(java_dir, exist_ok=True)
-
-            java_home_path = os.path.join(java_dir, java_home_relative_path)
-            java_path = os.path.join(java_dir, java_relative_path)
-
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            # determine Java installation
+            java_home_path = self._custom_settings.get("ls_java_home_path")
+            if java_home_path:
+                log.info(f"Using custom Java home path from configuration: {java_home_path}")
+            else:
+                java_home_path = self._get_or_install_bundled_java()
+            java_path = self._get_java_path(java_home_path)
             if not os.path.exists(java_path):
-                log.info(f"Downloading Java for {platform_id.value}...")
+                raise SolidLSPException(f"Java executable not found at {java_path}")
+            self._java_home_path = java_home_path
+
+            # construct command
+            jar_options = shlex.split(self._custom_settings.get("ls_jar_options", ""))
+            log.info(f"Using Groovy Language Server with jar options: {jar_options}")
+            return [java_path, "-jar", core_path, *jar_options]
+
+        @override
+        def create_launch_command_env(self) -> dict[str, str]:
+            return {"JAVA_HOME": self._java_home_path} if self._java_home_path is not None else {}
+
+        @staticmethod
+        def _get_java_path(java_home_path: str) -> str:
+            is_windows = PlatformUtils.get_platform_id().value.startswith("win-")
+            return os.path.join(java_home_path, "bin", "java.exe" if is_windows else "java")
+
+        def _get_or_install_bundled_java(self) -> str:
+            """
+            :return: the home directory of the JRE which is bundled with vscode-java, which is downloaded if necessary
+            """
+            # determine asset
+            platform_key = PlatformUtils.get_platform_id().value
+            if platform_key not in _BUNDLED_JRE_BY_PLATFORM:
+                raise SolidLSPException(
+                    f"There is no bundled Java for platform {platform_key}. Please set 'ls_java_home_path' in the groovy settings."
+                )
+            asset_platform, jre_dirname = _BUNDLED_JRE_BY_PLATFORM[platform_key]
+            version = self._custom_settings.get("vscode_java_version", DEFAULT_VSCODE_JAVA_VERSION)
+
+            # download and extract if necessary (legacy unversioned "java" dir reserved for INITIAL)
+            java_dirname = "java" if version == INITIAL_VSCODE_JAVA_VERSION else f"java-{version}"
+            java_dir = os.path.join(self._ls_resources_dir, "groovy_language_server", java_dirname)
+            java_home_path = os.path.join(java_dir, "extension", "jre", jre_dirname)
+            java_path = self._get_java_path(java_home_path)
+            if not os.path.exists(java_path):
+                log.info(f"Downloading Java for {platform_key}...")
+                os.makedirs(java_dir, exist_ok=True)
+                tag = f"v{version.rsplit('-', 1)[0]}"
                 FileUtils.download_and_extract_archive_verified(
-                    java_download_url,
+                    f"https://github.com/redhat-developer/vscode-java/releases/download/{tag}/java-{asset_platform}-{version}.vsix",
                     java_dir,
-                    java_archive_type,
-                    expected_sha256=java_dependency["sha256"],
+                    "zip",
+                    expected_sha256=_vscode_java_sha(version, platform_key),
                     allowed_hosts=VSCODE_JAVA_ALLOWED_HOSTS,
                 )
-
-                if not platform_id.value.startswith("win-"):
+                if not platform_key.startswith("win-"):
                     os.chmod(java_path, 0o755)
 
-        assert java_path and os.path.exists(java_path), f"Java executable not found at {java_path}"
-
-        ls_jar_path = cls._find_groovy_ls_jar(solidlsp_settings)
-
-        return GroovyRuntimeDependencyPaths(java_path=java_path, java_home_path=java_home_path, ls_jar_path=ls_jar_path)
-
-    @classmethod
-    def _find_groovy_ls_jar(cls, solidlsp_settings: SolidLSPSettings) -> str:
-        """
-        Find Groovy Language Server JAR file
-        """
-        if solidlsp_settings and solidlsp_settings.ls_specific_settings:
-            groovy_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.GROOVY)
-            config_jar_path = groovy_settings.get("ls_jar_path")
-            if config_jar_path and os.path.exists(config_jar_path):
-                log.info(f"Using Groovy LS JAR from configuration: {config_jar_path}")
-                return config_jar_path
-
-        # if JAR not found
-        raise RuntimeError(
-            "Groovy Language Server JAR not found. To use Groovy language support:\n"
-            "Set 'ls_jar_path' in groovy settings in serena_config.yml:\n"
-            "   ls_specific_settings:\n"
-            "     groovy:\n"
-            "       ls_jar_path: '/path/to/groovy-language-server.jar'\n"
-            "   Ensure the JAR file is available at the configured path\n"
-        )
+            return java_home_path
 
     def _create_base_initialize_params(self) -> dict:
         """

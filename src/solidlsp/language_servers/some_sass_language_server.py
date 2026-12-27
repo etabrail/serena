@@ -92,7 +92,6 @@ class SomeSassLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "scss",
             solidlsp_settings,
         )

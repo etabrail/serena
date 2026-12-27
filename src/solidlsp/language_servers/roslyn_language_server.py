@@ -173,7 +173,7 @@ class RoslynLanguageServer(SolidLanguageServer, ABC):
         :param language_name: the name of the language for use in messages
         :param project_file_suffixes: the filename suffixes of the project files which the server shall load
         """
-        super().__init__(config, repository_root_path, None, language_id, solidlsp_settings)
+        super().__init__(config, repository_root_path, language_id, solidlsp_settings)
         self._language_name = language_name
         self._project_file_suffixes = project_file_suffixes
         # Cache for original Roslyn symbol names with type annotations

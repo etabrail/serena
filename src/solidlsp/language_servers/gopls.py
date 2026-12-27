@@ -11,11 +11,11 @@ from typing import Any
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer, SymbolBodyFactory
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.subprocess_util import subprocess_run
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,20 @@ class Gopls(SolidLanguageServer):
     """
     Provides Go specific instantiation of the LanguageServer class using gopls.
     """
+
+    GO = SystemCommand(
+        product_name="Go",
+        names=("go",),
+        check_args=("version",),
+        installation_hint="Please install Go from https://golang.org/doc/install and make sure that it is in your PATH.",
+    )
+    GOPLS = SystemCommand(
+        product_name="gopls",
+        names=("gopls",),
+        check_args=("version",),
+        installation_hint="Please install gopls as described in https://pkg.go.dev/golang.org/x/tools/gopls#section-readme "
+        "and make sure that it is in your PATH (it might be installed in a different location than Go).",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "completionProvider", "definitionProvider")
     _IGNORED_DIRNAMES = (
@@ -61,55 +75,14 @@ class Gopls(SolidLanguageServer):
 
         return SolidLanguageServer._determine_log_level(line)
 
-    @staticmethod
-    def _get_go_version() -> str | None:
-        """Get the installed Go version or None if not found."""
-        try:
-            result = subprocess_run(["go", "version"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @staticmethod
-    def _get_gopls_version() -> str | None:
-        """Get the installed gopls version or None if not found."""
-        try:
-            result = subprocess_run(["gopls", "version"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @staticmethod
-    def _setup_runtime_dependency() -> bool:
-        """
-        Check if required Go runtime dependencies are available.
-        Raises RuntimeError with helpful message if dependencies are missing.
-        """
-        go_version = Gopls._get_go_version()
-        if not go_version:
-            raise RuntimeError(
-                "Go is not installed. Please install Go from https://golang.org/doc/install and make sure it is added to your PATH."
-            )
-
-        gopls_version = Gopls._get_gopls_version()
-        if not gopls_version:
-            raise RuntimeError(
-                "Found a Go version but gopls is not installed.\n"
-                "Please install gopls as described in https://pkg.go.dev/golang.org/x/tools/gopls#section-readme\n\n"
-                "After installation, make sure it is added to your PATH (it might be installed in a different location than Go)."
-            )
-
-        return True
-
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        self._setup_runtime_dependency()
+        super().__init__(config, repository_root_path, "go", solidlsp_settings)
 
-        super().__init__(config, repository_root_path, ProcessLaunchInfo(cmd="gopls", cwd=repository_root_path), "go", solidlsp_settings)
-        self.request_id = 0
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(
+            self._custom_settings, self._ls_resources_dir, self.GOPLS, prerequisites=[self.GO]
+        )
 
     def _create_base_initialize_params(self) -> dict:
         """

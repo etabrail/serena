@@ -25,7 +25,6 @@ All language servers use the `DependencyProvider` pattern to handle
   * launch command creation (and, optionally, environment setup)
 
 To implement a new language server using the DependencyProvider pattern:
-  * Pass `None` for `process_launch_info` in `super().__init__()` - the base class creates it via `_create_dependency_provider()`
   * Implement `_create_dependency_provider()` to return an inner `DependencyProvider` class instance.
     In simple cases, it can be instantiated with only two parameters: 
     ```python
@@ -59,7 +58,14 @@ To implement a new language server using the DependencyProvider pattern:
     Repeat this after changing the pinned version.
   - When adding a release, omit `legacy_version`: it is reserved for versions which were once installed in a directory without version.
   - Reference implementations: `CueLanguageServer` (simple), `TaploServer` (system command), `ClangdLanguageServer` (own provider subclass),
-    `PowerShellLanguageServer` (uses the `Release` without the provider)
+    `PowerShellLanguageServer` (additional dependency)
+
+- **`LanguageServerDependencyProviderSystemCommand`** - For language servers which Serena cannot install, i.e. which users install themselves
+  - Declare the command as a class attribute of the language server class: a `SystemCommand` defines the names of the command,
+    the installation hint and, as applicable, further places in which to look for it and the arguments for checking that it is usable.
+  - Instantiate the provider with the command and, as applicable, the launch arguments and the prerequisites (further `SystemCommand`s).
+  - Use `SystemCommand` directly if a tool is required by a language server which Serena installs (e.g. `PowerShellLanguageServer.PWSH`)
+  - Reference implementations: `CrystalLanguageServer` (simple), `Gopls` (prerequisite), `JuliaLanguageServer` (own provider subclass)
 
 - **`LanguageServerDependencyProviderBaseCommand`** - For the common case where the
   launch command is constructed from a *base command* (which the user can override via custom settings; handled generically)

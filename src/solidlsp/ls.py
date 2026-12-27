@@ -1709,7 +1709,6 @@ class SolidLanguageServer(ABC):
         self,
         config: LanguageServerConfig,
         repository_root_path: str,
-        process_launch_info: ProcessLaunchInfo | None,
         language_id: str,
         solidlsp_settings: SolidLSPSettings,
         cache_version_raw_document_symbols: Hashable = 1,
@@ -1721,10 +1720,6 @@ class SolidLanguageServer(ABC):
 
         :param config: the language server's configuration.
         :param repository_root_path: the root path of the repository.
-        :param process_launch_info: (DEPRECATED: pass None and implement _create_dependency_provider instead)
-            the command used to start the actual language server.
-            The command must pass appropriate flags to the binary, so that it runs in the stdio mode,
-            as opposed to HTTP, TCP modes supported by some language servers.
         :param language_id: The language identifier which will be passed to the language server in the `textDocument/didOpen`
             notification by default.
             If the language server uses multiple language identifiers, it must override the method `get_language_id_for_file`
@@ -1748,9 +1743,7 @@ class SolidLanguageServer(ABC):
         self.repository_root_path: str = repository_root_path
         self._ls_specific_raw_document_symbols_cache_version = cache_version_raw_document_symbols
 
-        log.debug(
-            f"Creating language server instance for {repository_root_path=} with {language_id=} and process launch info: {process_launch_info}"
-        )
+        log.debug(f"Creating language server instance for {repository_root_path=} with {language_id=}")
 
         self.language_id = language_id
         """
@@ -1813,7 +1806,6 @@ class SolidLanguageServer(ABC):
             logging_fn = None
 
         # create the low-level server interface, potentially installing dependencies and launching a subprocess
-        self._process_launch_info: ProcessLaunchInfo | None = process_launch_info
         self._dependency_provider: LanguageServerDependencyProvider | None = None
         self.server = self._create_language_server_interface(logging_fn)
         """
@@ -1848,14 +1840,13 @@ class SolidLanguageServer(ABC):
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
         """
-        Creates the dependency provider for this language server.
+        Creates the dependency provider for this language server, which determines the command with which it is launched.
+        The command must pass appropriate flags to the language server, so that it communicates via stdio.
 
-        Subclasses should override this method to provide their specific dependency provider.
-        This method is only called if process_launch_info is not passed to __init__.
+        Subclasses must override this method unless they connect to a language server which is already running
+        (see :meth:`_create_language_server_interface`).
         """
-        raise NotImplementedError(
-            f"{self.__class__.__name__} must implement _create_dependency_provider() or pass process_launch_info to __init__()"
-        )
+        raise NotImplementedError(f"{self.__class__.__name__} must implement _create_dependency_provider()")
 
     def _get_dependency_provider(self) -> LanguageServerDependencyProvider:
         if self._dependency_provider is None:
@@ -1867,7 +1858,7 @@ class SolidLanguageServer(ABC):
         Installs the runtime dependencies whose installation is deferred until the language server is launched.
 
         The remaining dependencies are installed upon instantiation of the language server.
-        Language servers created with a fixed launch command have no dependency provider and thus nothing to install here.
+        Language servers which are not launched by Serena have no dependency provider and thus nothing to install here.
         """
         if self._dependency_provider is not None:
             self._dependency_provider.install_dependencies()
@@ -1877,11 +1868,6 @@ class SolidLanguageServer(ABC):
         cmd = dependency_provider.create_launch_command()
         env = dependency_provider.create_launch_command_env()
         return ProcessLaunchInfo(cmd=cmd, cwd=self.repository_root_path, env=env)
-
-    def _get_process_launch_info(self) -> ProcessLaunchInfo:
-        if self._process_launch_info is None:
-            self._process_launch_info = self._create_process_launch_info()
-        return self._process_launch_info
 
     def _create_language_server_interface(self, logging_fn: Callable[[str, str, StringDict | str], None] | None) -> LanguageServerInterface:
         """
@@ -1896,7 +1882,7 @@ class SolidLanguageServer(ABC):
         :return: the interface
         """
         language_id = self.language_id
-        process_launch_info = self._get_process_launch_info()
+        process_launch_info = self._create_process_launch_info()
         log.debug(f"Creating language server instance with {language_id=} and {process_launch_info}")
         return StdioLanguageServer(
             process_launch_info,

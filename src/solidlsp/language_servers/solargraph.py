@@ -13,11 +13,11 @@ import threading
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderBaseCommand
 from solidlsp.initialize_params import DefaultInitializeParamsBuilder, InitializeParamsBuilder
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.lsp_protocol_handler.lsp_types import InitializeResult
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.util.subprocess_util import subprocess_run
 
@@ -49,151 +49,156 @@ class Solargraph(SolidLanguageServer):
         Creates a Solargraph instance. This class is not meant to be instantiated directly.
         Use LanguageServer.create() instead.
         """
-        solargraph_cmd = self._setup_runtime_dependencies(config, repository_root_path)
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=[*solargraph_cmd, "stdio"], cwd=repository_root_path),
-            "ruby",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "ruby", solidlsp_settings)
         self.analysis_complete = threading.Event()
 
         # Set timeout for Solargraph requests - Bundler environments may need more time
         self.set_request_timeout(120.0)  # 120 seconds for initialization and requests
 
-    @staticmethod
-    def _setup_runtime_dependencies(config: LanguageServerConfig, repository_root_path: str) -> list[str]:
-        """
-        Setup runtime dependencies for Solargraph and return the command to start the server.
-        """
-        # Check if Ruby is installed
-        try:
-            result = subprocess_run(["ruby", "--version"], check=True, capture_output=True, cwd=repository_root_path, text=True)
-            ruby_version = result.stdout.strip()
-            log.info(f"Ruby version: {ruby_version}")
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir, self.repository_root_path)
 
-            # Extract version number for compatibility checks
-            version_match = re.search(r"ruby (\d+)\.(\d+)\.(\d+)", ruby_version)
-            if version_match:
-                major, minor, patch = map(int, version_match.groups())
-                if major < 2 or (major == 2 and minor < 6):
-                    log.warning(f"Warning: Ruby {major}.{minor}.{patch} detected. Solargraph works best with Ruby 2.6+")
+    class DependencyProvider(LanguageServerDependencyProviderBaseCommand):
+        def __init__(self, custom_settings: SolidLSPSettings.CustomLSSettings, ls_resources_dir: str, repository_root_path: str):
+            super().__init__(custom_settings, ls_resources_dir)
+            self._repository_root_path = repository_root_path
 
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "Unknown error")
-            raise RuntimeError(
-                f"Error checking Ruby installation: {error_msg}. Please ensure Ruby is properly installed and in PATH."
-            ) from e
-        except FileNotFoundError as e:
-            raise RuntimeError(
-                "Ruby is not installed or not found in PATH. Please install Ruby using one of these methods:\n"
-                "  - Using rbenv: rbenv install 3.0.0 && rbenv global 3.0.0\n"
-                "  - Using RVM: rvm install 3.0.0 && rvm use 3.0.0 --default\n"
-                "  - Using asdf: asdf install ruby 3.0.0 && asdf global ruby 3.0.0\n"
-                "  - System package manager (brew install ruby, apt install ruby, etc.)"
-            ) from e
+        @override
+        def _create_launch_command_from_base_command(self, base_command: list[str]) -> list[str]:
+            return [*base_command, "stdio"]
 
-        # Helper function for Windows-compatible executable search
-        def find_executable_with_extensions(executable_name: str) -> str | None:
-            """Find executable with Windows-specific extensions if on Windows."""
-            import platform
-
-            if platform.system() == "Windows":
-                for ext in [".bat", ".cmd", ".exe"]:
-                    path = shutil.which(f"{executable_name}{ext}")
-                    if path:
-                        return path
-                return shutil.which(executable_name)
-            else:
-                return shutil.which(executable_name)
-
-        # Check for Bundler project (Gemfile exists)
-        gemfile_path = os.path.join(repository_root_path, "Gemfile")
-        gemfile_lock_path = os.path.join(repository_root_path, "Gemfile.lock")
-        is_bundler_project = os.path.exists(gemfile_path)
-
-        if is_bundler_project:
-            log.info("Detected Bundler project (Gemfile found)")
-
-            # Check if bundle command is available
-            bundle_path = find_executable_with_extensions("bundle")
-            if not bundle_path:
-                # Try common bundle executables
-                for bundle_cmd in ["bin/bundle", "bundle"]:
-                    if bundle_cmd.startswith("bin/"):
-                        bundle_full_path = os.path.join(repository_root_path, bundle_cmd)
-                    else:
-                        bundle_full_path = find_executable_with_extensions(bundle_cmd)
-                    if bundle_full_path and os.path.exists(bundle_full_path):
-                        bundle_path = bundle_full_path if bundle_cmd.startswith("bin/") else bundle_cmd
-                        break
-
-            if not bundle_path:
-                raise RuntimeError(
-                    "Bundler project detected but 'bundle' command not found. Please install Bundler:\n"
-                    "  - gem install bundler\n"
-                    "  - Or use your Ruby version manager's bundler installation\n"
-                    "  - Ensure the bundle command is in your PATH"
-                )
-
-            # Check if solargraph is in Gemfile.lock
-            solargraph_in_bundle = False
-            if os.path.exists(gemfile_lock_path):
-                try:
-                    with open(gemfile_lock_path) as f:
-                        content = f.read()
-                        solargraph_in_bundle = "solargraph" in content.lower()
-                except Exception as e:
-                    log.warning(f"Warning: Could not read Gemfile.lock: {e}")
-
-            if solargraph_in_bundle:
-                log.info("Found solargraph in Gemfile.lock")
-                return [bundle_path, "exec", "solargraph"]
-            else:
-                log.warning(
-                    "solargraph not found in Gemfile.lock. Please add 'gem \"solargraph\"' to your Gemfile and run 'bundle install'",
-                )
-                # Fall through to global installation check
-
-        # Check if solargraph is installed globally
-        # First, try to find solargraph in PATH (includes asdf shims) with Windows support
-        solargraph_path = find_executable_with_extensions("solargraph")
-        if solargraph_path:
-            log.info(f"Found solargraph at: {solargraph_path}")
-            return [solargraph_path]
-
-        # Fallback to gem exec (for non-Bundler projects or when global solargraph not found)
-        if not is_bundler_project:
-            runtime_dependencies = [
-                {
-                    "url": "https://rubygems.org/downloads/solargraph-0.51.1.gem",
-                    "installCommand": "gem install solargraph -v 0.51.1",
-                    "binaryName": "solargraph",
-                    "archiveType": "gem",
-                }
-            ]
-
-            dependency = runtime_dependencies[0]
+        @override
+        def _create_default_base_command(self) -> list[str]:
+            # Check if Ruby is installed
             try:
-                result = subprocess_run(
-                    ["gem", "list", "^solargraph$", "-i"], check=False, capture_output=True, text=True, cwd=repository_root_path
-                )
-                if result.stdout.strip() == "false":
-                    log.info("Installing Solargraph...")
-                    subprocess_run(dependency["installCommand"].split(), check=True, capture_output=True, cwd=repository_root_path)
+                result = subprocess_run(["ruby", "--version"], check=True, capture_output=True, cwd=self._repository_root_path, text=True)
+                ruby_version = result.stdout.strip()
+                log.info(f"Ruby version: {ruby_version}")
 
-                return ["gem", "exec", "solargraph"]
+                # Extract version number for compatibility checks
+                version_match = re.search(r"ruby (\d+)\.(\d+)\.(\d+)", ruby_version)
+                if version_match:
+                    major, minor, patch = map(int, version_match.groups())
+                    if major < 2 or (major == 2 and minor < 6):
+                        log.warning(f"Warning: Ruby {major}.{minor}.{patch} detected. Solargraph works best with Ruby 2.6+")
+
             except subprocess.CalledProcessError as e:
-                error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or str(e))
+                error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "Unknown error")
                 raise RuntimeError(
-                    f"Failed to check or install Solargraph: {error_msg}\nPlease try installing manually: gem install solargraph"
+                    f"Error checking Ruby installation: {error_msg}. Please ensure Ruby is properly installed and in PATH."
                 ) from e
-        else:
-            raise RuntimeError(
-                "This appears to be a Bundler project, but solargraph is not available. "
-                "Please add 'gem \"solargraph\"' to your Gemfile and run 'bundle install'."
-            )
+            except FileNotFoundError as e:
+                raise RuntimeError(
+                    "Ruby is not installed or not found in PATH. Please install Ruby using one of these methods:\n"
+                    "  - Using rbenv: rbenv install 3.0.0 && rbenv global 3.0.0\n"
+                    "  - Using RVM: rvm install 3.0.0 && rvm use 3.0.0 --default\n"
+                    "  - Using asdf: asdf install ruby 3.0.0 && asdf global ruby 3.0.0\n"
+                    "  - System package manager (brew install ruby, apt install ruby, etc.)"
+                ) from e
+
+            # Helper function for Windows-compatible executable search
+            def find_executable_with_extensions(executable_name: str) -> str | None:
+                """Find executable with Windows-specific extensions if on Windows."""
+                import platform
+
+                if platform.system() == "Windows":
+                    for ext in [".bat", ".cmd", ".exe"]:
+                        path = shutil.which(f"{executable_name}{ext}")
+                        if path:
+                            return path
+                    return shutil.which(executable_name)
+                else:
+                    return shutil.which(executable_name)
+
+            # Check for Bundler project (Gemfile exists)
+            gemfile_path = os.path.join(self._repository_root_path, "Gemfile")
+            gemfile_lock_path = os.path.join(self._repository_root_path, "Gemfile.lock")
+            is_bundler_project = os.path.exists(gemfile_path)
+
+            if is_bundler_project:
+                log.info("Detected Bundler project (Gemfile found)")
+
+                # Check if bundle command is available
+                bundle_path = find_executable_with_extensions("bundle")
+                if not bundle_path:
+                    # Try common bundle executables
+                    for bundle_cmd in ["bin/bundle", "bundle"]:
+                        if bundle_cmd.startswith("bin/"):
+                            bundle_full_path = os.path.join(self._repository_root_path, bundle_cmd)
+                        else:
+                            bundle_full_path = find_executable_with_extensions(bundle_cmd)
+                        if bundle_full_path and os.path.exists(bundle_full_path):
+                            bundle_path = bundle_full_path if bundle_cmd.startswith("bin/") else bundle_cmd
+                            break
+
+                if not bundle_path:
+                    raise RuntimeError(
+                        "Bundler project detected but 'bundle' command not found. Please install Bundler:\n"
+                        "  - gem install bundler\n"
+                        "  - Or use your Ruby version manager's bundler installation\n"
+                        "  - Ensure the bundle command is in your PATH"
+                    )
+
+                # Check if solargraph is in Gemfile.lock
+                solargraph_in_bundle = False
+                if os.path.exists(gemfile_lock_path):
+                    try:
+                        with open(gemfile_lock_path) as f:
+                            content = f.read()
+                            solargraph_in_bundle = "solargraph" in content.lower()
+                    except Exception as e:
+                        log.warning(f"Warning: Could not read Gemfile.lock: {e}")
+
+                if solargraph_in_bundle:
+                    log.info("Found solargraph in Gemfile.lock")
+                    return [bundle_path, "exec", "solargraph"]
+                else:
+                    log.warning(
+                        "solargraph not found in Gemfile.lock. Please add 'gem \"solargraph\"' to your Gemfile and run 'bundle install'",
+                    )
+                    # Fall through to global installation check
+
+            # Check if solargraph is installed globally
+            # First, try to find solargraph in PATH (includes asdf shims) with Windows support
+            solargraph_path = find_executable_with_extensions("solargraph")
+            if solargraph_path:
+                log.info(f"Found solargraph at: {solargraph_path}")
+                return [solargraph_path]
+
+            # Fallback to gem exec (for non-Bundler projects or when global solargraph not found)
+            if not is_bundler_project:
+                runtime_dependencies = [
+                    {
+                        "url": "https://rubygems.org/downloads/solargraph-0.51.1.gem",
+                        "installCommand": "gem install solargraph -v 0.51.1",
+                        "binaryName": "solargraph",
+                        "archiveType": "gem",
+                    }
+                ]
+
+                dependency = runtime_dependencies[0]
+                try:
+                    result = subprocess_run(
+                        ["gem", "list", "^solargraph$", "-i"], check=False, capture_output=True, text=True, cwd=self._repository_root_path
+                    )
+                    if result.stdout.strip() == "false":
+                        log.info("Installing Solargraph...")
+                        subprocess_run(
+                            dependency["installCommand"].split(), check=True, capture_output=True, cwd=self._repository_root_path
+                        )
+
+                    return ["gem", "exec", "solargraph"]
+                except subprocess.CalledProcessError as e:
+                    error_msg = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or str(e))
+                    raise RuntimeError(
+                        f"Failed to check or install Solargraph: {error_msg}\nPlease try installing manually: gem install solargraph"
+                    ) from e
+            else:
+                raise RuntimeError(
+                    "This appears to be a Bundler project, but solargraph is not available. "
+                    "Please add 'gem \"solargraph\"' to your Gemfile and run 'bundle install'."
+                )
 
     @staticmethod
     def _detect_rails_project(repository_root_path: str) -> bool:

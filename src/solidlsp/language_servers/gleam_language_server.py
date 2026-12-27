@@ -8,16 +8,13 @@ compiler itself (https://gleam.run).
 # SPDX-License-Identifier: MIT
 
 import logging
-import shutil
 import subprocess
 
 from overrides import override
 
-from solidlsp.ls import (
-    LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
-    SolidLanguageServer,
-)
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -47,36 +44,22 @@ class GleamLanguageServer(SolidLanguageServer):
     require Erlang, but the LSP's analysis path does not.)
     """
 
+    GLEAM = SystemCommand(
+        product_name="Gleam",
+        names=("gleam",),
+        installation_hint="Please install the Gleam compiler from https://gleam.run/getting-started/installing/, "
+        "which bundles the language server, and make sure that it is in your PATH.",
+    )
+
     # Gleam writes compiled output and downloaded dependencies under build/.
     _IGNORED_DIRNAMES = ("build",)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "gleam", solidlsp_settings)
+        super().__init__(config, repository_root_path, "gleam", solidlsp_settings)
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Discover the Gleam compiler executable on PATH.
-
-            :return: path to the ``gleam`` binary
-            :raises FileNotFoundError: if ``gleam`` is neither on PATH nor provided via ``ls_path``
-            """
-            gleam_binary = shutil.which("gleam")
-            if gleam_binary is None:
-                raise FileNotFoundError(
-                    "Gleam is not installed or not in PATH.\n"
-                    "Please install the Gleam compiler from https://gleam.run/getting-started/installing/\n"
-                    "and ensure the 'gleam' binary is available on your PATH.\n"
-                    "The Gleam language server is bundled with the compiler and is started via `gleam lsp`."
-                )
-            return gleam_binary
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            # `gleam lsp` runs the language server over stdio.
-            return [core_path, "lsp"]
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.GLEAM, launch_args=["lsp"])
 
     @override
     def _supports_pull_diagnostics(self) -> bool:
@@ -107,9 +90,9 @@ class GleamLanguageServer(SolidLanguageServer):
         ``$/progress``; pre-fetching keeps the readiness wait short and avoids first-request
         races on slow CI runners.
         """
-        gleam_path = shutil.which("gleam")
+        gleam_path = self.GLEAM.find()
         if gleam_path is None:
-            return  # _get_or_install_core_dependency will raise a clear error when the server starts
+            return
         try:
             result = subprocess.run(
                 [gleam_path, "deps", "download"],

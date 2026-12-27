@@ -63,10 +63,10 @@ import zipfile
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.language_servers.common import RuntimeDependency, RuntimeDependencyCollection
 from solidlsp.ls import SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -101,15 +101,10 @@ def _pasls_sha(version: str, platform_key: str) -> str | None:
     return None
 
 
-class PascalLanguageServer(SolidLanguageServer):
+class PaslsInstaller:
     """
-    Provides Pascal specific instantiation of the LanguageServer class using pasls.
-    Contains various configurations and settings specific to Free Pascal and Lazarus.
-    Supports overriding the bundled pasls version via ``pasls_version``.
+    Installs and updates pasls, i.e. the pinned release or the one which is chosen by the user, with checksum verification.
     """
-
-    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
-    _IGNORED_DIRNAMES = ("lib", "backup", "__history", "__recovery", "bin", "node_modules")
 
     # URL configuration
     PASLS_VERSION = PASLS_VERSION
@@ -124,63 +119,6 @@ class PascalLanguageServer(SolidLanguageServer):
 
     # Network timeout (seconds)
     NETWORK_TIMEOUT = 10
-
-    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        """
-        Creates a PascalLanguageServer instance. This class is not meant to be instantiated directly.
-        Use LanguageServer.create() instead.
-        """
-        pasls_executable_path = self._setup_runtime_dependencies(solidlsp_settings)
-
-        # Build environment variables for pasls
-        # These control CodeTools' configuration and target platform settings
-        proc_env: dict[str, str] = {}
-
-        # Read from ls_specific_settings["pascal"]
-        from solidlsp.ls_config import LanguageServerId
-
-        pascal_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.PASCAL)
-
-        # pp: Path to FPC compiler driver (must be fpc.exe, NOT ppc386.exe/ppcx64.exe)
-        # CodeTools queries fpc.exe for configuration via "fpc -iV", "fpc -iTO", etc.
-        pp = pascal_settings.get("pp", "")
-        if pp:
-            proc_env["PP"] = pp
-            log.info(f"Setting PP={pp} from ls_specific_settings")
-
-        # fpcdir: Path to FPC source directory (e.g., "D:/laz32/fpcsrc")
-        fpcdir = pascal_settings.get("fpcdir", "")
-        if fpcdir:
-            proc_env["FPCDIR"] = fpcdir
-            log.info(f"Setting FPCDIR={fpcdir} from ls_specific_settings")
-
-        # lazarusdir: Path to Lazarus directory (e.g., "D:/laz32/lazarus")
-        lazarusdir = pascal_settings.get("lazarusdir", "")
-        if lazarusdir:
-            proc_env["LAZARUSDIR"] = lazarusdir
-            log.info(f"Setting LAZARUSDIR={lazarusdir} from ls_specific_settings")
-
-        # fpc_target: Override target OS (e.g., "Win32", "Win64", "Linux")
-        fpc_target = pascal_settings.get("fpc_target", "")
-        if fpc_target:
-            proc_env["FPCTARGET"] = fpc_target
-            log.info(f"Setting FPCTARGET={fpc_target} from ls_specific_settings")
-
-        # fpc_target_cpu: Override target CPU (e.g., "i386", "x86_64", "aarch64")
-        fpc_target_cpu = pascal_settings.get("fpc_target_cpu", "")
-        if fpc_target_cpu:
-            proc_env["FPCTARGETCPU"] = fpc_target_cpu
-            log.info(f"Setting FPCTARGETCPU={fpc_target_cpu} from ls_specific_settings")
-
-        self._proc_env = dict(proc_env)
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=pasls_executable_path, cwd=repository_root_path, env=proc_env),
-            "pascal",
-            solidlsp_settings,
-        )
-        self.server_ready = threading.Event()
 
     # ============== Metadata Directory Management ==============
 
@@ -642,32 +580,17 @@ class PascalLanguageServer(SolidLanguageServer):
             shutil.rmtree(temp_archive_dir, ignore_errors=True)
 
     @classmethod
-    def _setup_runtime_dependencies(cls, solidlsp_settings: SolidLSPSettings) -> list[str]:
+    def get_or_install(cls, ls_resources_dir: str, pasls_version: str) -> str:
         """
-        Setup runtime dependencies for Pascal Language Server (pasls).
-        Downloads the pinned Serena-supported pasls release with checksum verification.
-
-        Returns:
-            list[str]: The launch command for the pasls server
-
+        :param ls_resources_dir: the directory for the language server's data
+        :param pasls_version: the version to install
+        :return: the path of the executable
         """
-        pascal_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.PASCAL)
-        pasls_version = pascal_settings.get("pasls_version", PASLS_VERSION)
         releases_url = f"https://github.com/zen010101/pascal-language-server/releases/download/{pasls_version}"
         api_url = f"https://api.github.com/repos/zen010101/pascal-language-server/releases/tags/{pasls_version}"
 
-        # Check if pasls is already in PATH
-        pasls_in_path = shutil.which("pasls")
-        if pasls_in_path:
-            log.info(f"Found pasls in PATH: {pasls_in_path}")
-            return [pasls_in_path]
-
         # legacy unversioned dir reserved for INITIAL; every other version goes into a versioned subdir
-        pasls_dir = (
-            cls.ls_resources_dir(solidlsp_settings)
-            if pasls_version == INITIAL_PASLS_VERSION
-            else os.path.join(cls.ls_resources_dir(solidlsp_settings), f"pasls-{pasls_version}")
-        )
+        pasls_dir = ls_resources_dir if pasls_version == INITIAL_PASLS_VERSION else os.path.join(ls_resources_dir, f"pasls-{pasls_version}")
         os.makedirs(pasls_dir, exist_ok=True)
 
         # Clean up old files from previous sessions
@@ -785,7 +708,64 @@ class PascalLanguageServer(SolidLanguageServer):
             pass  # May fail on Windows, ignore
 
         log.info(f"Using pasls at: {pasls_executable_path}")
-        return [pasls_executable_path]
+        return pasls_executable_path
+
+
+class PascalLanguageServer(SolidLanguageServer):
+    """
+    Provides Pascal specific instantiation of the LanguageServer class using pasls.
+    Contains various configurations and settings specific to Free Pascal and Lazarus.
+    Supports overriding the bundled pasls version via ``pasls_version``.
+    """
+
+    _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
+    _IGNORED_DIRNAMES = ("lib", "backup", "__history", "__recovery", "bin", "node_modules")
+
+    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
+        """
+        Creates a PascalLanguageServer instance. This class is not meant to be instantiated directly.
+        Use LanguageServer.create() instead.
+        """
+        super().__init__(config, repository_root_path, "pascal", solidlsp_settings)
+        self.server_ready = threading.Event()
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+
+    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
+        _ENV_VARS_BY_SETTING = {
+            "pp": "PP",
+            "fpcdir": "FPCDIR",
+            "lazarusdir": "LAZARUSDIR",
+            "fpc_target": "FPCTARGET",
+            "fpc_target_cpu": "FPCTARGETCPU",
+        }
+        """
+        maps the settings for CodeTools (see module docstring) to the environment variables from which pasls reads them
+        """
+
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            pasls_in_path = shutil.which("pasls")
+            if pasls_in_path:
+                log.info(f"Found pasls in PATH: {pasls_in_path}")
+                return pasls_in_path
+            return PaslsInstaller.get_or_install(self._ls_resources_dir, self._custom_settings.get("pasls_version", PASLS_VERSION))
+
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            return [core_path]
+
+        @override
+        def create_launch_command_env(self) -> dict[str, str]:
+            env = {}
+            for setting, env_var in self._ENV_VARS_BY_SETTING.items():
+                value = self._custom_settings.get(setting, "")
+                if value:
+                    env[env_var] = value
+                    log.info(f"Setting {env_var}={value} from ls_specific_settings")
+            return env
 
     def _create_base_initialize_params(self) -> dict:
         """
@@ -806,9 +786,10 @@ class PascalLanguageServer(SolidLanguageServer):
         # - FPCTARGETCPU: Target CPU
         initialization_options: dict = {}
 
+        configured_env = self._get_dependency_provider().create_launch_command_env()
         env_vars = ["PP", "FPCDIR", "LAZARUSDIR", "FPCTARGET", "FPCTARGETCPU"]
         for var in env_vars:
-            value = self._proc_env.get(var) or os.environ.get(var, "")
+            value = configured_env.get(var) or os.environ.get(var, "")
             if value:
                 initialization_options[var] = value
 

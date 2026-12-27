@@ -4,13 +4,12 @@ Provides QML specific instantiation of the LanguageServer class using Qt's qmlls
 # SPDX-License-Identifier: MIT
 
 import logging
-import shutil
 
-from solidlsp.ls import (
-    LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
-    SolidLanguageServer,
-)
+from overrides import override
+
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -25,38 +24,22 @@ class QmlLanguageServer(SolidLanguageServer):
     It must be installed separately; see https://doc.qt.io/qt-6/qtqml-tooling-qmlls.html
     for installation instructions.
 
-    The dependency provider looks for ``qmlls6`` first, then falls back to ``qmlls``.
     Users can override the executable via the ``ls_path`` entry in ``ls_specific_settings.qml``.
     """
 
+    QMLLS = SystemCommand(
+        product_name="qmlls (QML language server)",
+        names=("qmlls6", "qmlls"),
+        installation_hint="Please install Qt 6 and make sure that `qmlls` (or `qmlls6`) is in your PATH. "
+        "See: https://doc.qt.io/qt-6/qtqml-tooling-qmlls.html",
+    )
+
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "qml", solidlsp_settings)
+        super().__init__(config, repository_root_path, "qml", solidlsp_settings)
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Discover the qmlls executable on PATH.
-
-            Tries ``qmlls6`` first (Qt 6+), then falls back to ``qmlls``.
-
-            :return: path to the qmlls executable
-            :raises FileNotFoundError: if qmlls is neither on PATH nor provided via ``ls_path``
-            """
-            qmlls_binary = shutil.which("qmlls6") or shutil.which("qmlls")
-            if qmlls_binary is None:
-                raise FileNotFoundError(
-                    "qmlls (QML language server) is not installed or not in PATH.\n"
-                    "Please install Qt 6 and ensure 'qmlls' (or 'qmlls6') is available on your PATH.\n"
-                    "See: https://doc.qt.io/qt-6/qtqml-tooling-qmlls.html"
-                )
-            return qmlls_binary
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            # qmlls communicates via stdio by default; no extra flags are required.
-            return [core_path]
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.QMLLS)
 
     def _create_base_initialize_params(self) -> dict:
         """

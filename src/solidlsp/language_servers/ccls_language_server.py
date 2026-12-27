@@ -33,12 +33,10 @@ import logging
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
 from solidlsp.language_servers.common import UE_IGNORED_DIRNAMES, is_unreal_engine_project
-from solidlsp.ls import (
-    LanguageServerDependencyProvider,
-    LanguageServerDependencyProviderSinglePath,
-    SolidLanguageServer,
-)
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
+from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.settings import SolidLSPSettings
 
@@ -55,6 +53,19 @@ class CCLS(SolidLanguageServer):
 
     """
 
+    CCLS_COMMAND = SystemCommand(
+        product_name="ccls",
+        names=("ccls",),
+        installation_hint="Please install ccls using your system package manager:\n"
+        "  Linux (Ubuntu/Debian): sudo apt-get install ccls\n"
+        "  Linux (Fedora/RHEL):   sudo dnf install ccls\n"
+        "  Linux (Arch):          sudo pacman -S ccls\n"
+        "  macOS (Homebrew):      brew install ccls\n"
+        "  Windows:               choco install ccls\n\n"
+        "For build instructions and more details, see:\n"
+        "  https://github.com/MaskRay/ccls/wiki/Build",
+    )
+
     _IGNORED_DIRNAMES = (".ccls-cache",)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
@@ -62,40 +73,14 @@ class CCLS(SolidLanguageServer):
         Creates a CclsLanguageServer instance. This class is not meant to be instantiated directly.
         Use LanguageServer.create() instead.
         """
-        super().__init__(config, repository_root_path, None, "cpp", solidlsp_settings)
+        super().__init__(config, repository_root_path, "cpp", solidlsp_settings)
 
+    @override
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
-        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.CCLS_COMMAND)
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
         return super().is_ignored_dirname(dirname) or (
             is_unreal_engine_project(self.repository_root_path) and self._matches_dirname(dirname, UE_IGNORED_DIRNAMES)
         )
-
-    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
-        def _get_or_install_core_dependency(self) -> str:
-            """
-            Resolve ccls path from system or raise helpful error if missing.
-            Allows override via ls_specific_settings[language].ls_path.
-            """
-            import shutil
-
-            ccls_path = shutil.which("ccls")
-            if not ccls_path:
-                raise FileNotFoundError(
-                    "ccls is not installed on your system.\n"
-                    "Please install ccls using your system package manager:\n"
-                    "  Linux (Ubuntu/Debian): sudo apt-get install ccls\n"
-                    "  Linux (Fedora/RHEL):   sudo dnf install ccls\n"
-                    "  Linux (Arch):          sudo pacman -S ccls\n"
-                    "  macOS (Homebrew):      brew install ccls\n"
-                    "  Windows:               choco install ccls\n\n"
-                    "For build instructions and more details, see:\n"
-                    "  https://github.com/MaskRay/ccls/wiki/Build"
-                )
-            log.info(f"Using system-installed ccls at {ccls_path}")
-            return ccls_path
-
-        def _create_launch_command(self, core_path: str) -> list[str]:
-            return [core_path]

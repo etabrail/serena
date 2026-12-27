@@ -88,7 +88,6 @@ class NextflowLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "nextflow",
             solidlsp_settings,
         )

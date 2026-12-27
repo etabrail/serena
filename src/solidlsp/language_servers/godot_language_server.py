@@ -56,7 +56,7 @@ class GodotLanguageServer(SolidLanguageServer):
         self._configured_request_timeout: float | None = None
 
         # Dummy ProcessLaunchInfo — _create_language_server_interface() ignores it
-        super().__init__(config, repository_root_path, None, "gdscript", solidlsp_settings)
+        super().__init__(config, repository_root_path, "gdscript", solidlsp_settings)
 
     def set_request_timeout(self, timeout: float | None) -> None:
         """Cap the timeout at the value configured in ls_specific_settings, if set."""

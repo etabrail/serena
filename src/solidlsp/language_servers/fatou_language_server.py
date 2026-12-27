@@ -29,7 +29,7 @@ class FatouLanguageServer(SolidLanguageServer):
     _IGNORED_DIRNAMES = (".julia", "build", "dist")
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "julia", solidlsp_settings)
+        super().__init__(config, repository_root_path, "julia", solidlsp_settings)
         self._indexing_timeout = float(self._custom_settings.get("indexing_timeout", DEFAULT_INDEXING_TIMEOUT))
 
     def _create_dependency_provider(self) -> LanguageServerDependencyProvider:

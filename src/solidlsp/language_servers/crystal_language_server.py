@@ -4,14 +4,14 @@ Provides Crystal specific instantiation of the LanguageServer class using Crysta
 # SPDX-License-Identifier: MIT
 
 import logging
-import shutil
 import time
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
 log = logging.getLogger(__name__)
@@ -38,36 +38,21 @@ class CrystalLanguageServer(SolidLanguageServer):
     * Document symbols work reliably for all requests.
     """
 
+    CRYSTALLINE = SystemCommand(
+        product_name="Crystalline (Crystal language server)",
+        names=("crystalline",),
+        installation_hint="Please install it from https://github.com/elbywan/crystalline and make sure that it is in your PATH.",
+    )
+
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync",)
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        crystal_ls_path = self._find_crystalline()
-
-        super().__init__(
-            config,
-            repository_root_path,
-            ProcessLaunchInfo(cmd=[crystal_ls_path], cwd=repository_root_path),
-            "crystal",
-            solidlsp_settings,
-        )
+        super().__init__(config, repository_root_path, "crystal", solidlsp_settings)
         self._initialization_timestamp: float | None = None
 
-    @staticmethod
-    def _find_crystalline() -> str:
-        """
-        Find the Crystalline executable on PATH.
-
-        :return: path to the Crystalline executable
-        :raises RuntimeError: if Crystalline is not found
-        """
-        path = shutil.which("crystalline")
-        if path is None:
-            raise RuntimeError(
-                "Crystalline (Crystal language server) is not installed or not in PATH.\n"
-                "Please install it from https://github.com/elbywan/crystalline\n"
-                "and make sure the 'crystalline' binary is available on your PATH."
-            )
-        return path
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(self._custom_settings, self._ls_resources_dir, self.CRYSTALLINE)
 
     def _wait_for_compilation(self) -> None:
         """

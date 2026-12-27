@@ -118,7 +118,6 @@ class TerraformLS(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "terraform",
             solidlsp_settings,
         )

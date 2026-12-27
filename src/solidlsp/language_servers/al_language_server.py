@@ -18,12 +18,12 @@ from pathlib import Path
 from overrides import override
 
 from solidlsp import ls_types
+from solidlsp.dependency_provider import LanguageServerDependencyProvider, LanguageServerDependencyProviderSinglePath
 from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, SolidLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_config import LanguageServerConfig
 from solidlsp.ls_types import SymbolKind
 from solidlsp.ls_utils import FileUtils
 from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, LocationLink
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
@@ -142,10 +142,6 @@ class ALLanguageServer(SolidLanguageServer):
             3. Extract and configure the platform-specific executable
 
         """
-        # Setup runtime dependencies and get the language server command
-        # This will download the AL extension if needed
-        cmd = self._setup_runtime_dependencies(config, solidlsp_settings)
-
         self._project_load_check_supported: bool = True
         """Whether the AL server supports the project load status check request.
         
@@ -154,323 +150,238 @@ class ALLanguageServer(SolidLanguageServer):
         request fails, preventing repeated unsuccessful attempts.
         """
 
-        super().__init__(config, repository_root_path, ProcessLaunchInfo(cmd=cmd, cwd=repository_root_path), "al", solidlsp_settings)
+        super().__init__(config, repository_root_path, "al", solidlsp_settings)
 
         # Cache mapping (file_path, line, char) -> original_full_name for hover injection
         self._al_original_names: dict[tuple[str, int, int], str] = {}
+
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return self.DependencyProvider(self._custom_settings, self._ls_resources_dir)
 
     @staticmethod
     def _normalize_path(path: str) -> str:
         """Normalize file path for consistent cache key usage across platforms."""
         return path.replace("\\", "/")
 
-    @classmethod
-    def _download_al_extension(cls, url: str, target_dir: str, expected_sha256: str | None) -> bool:
+    class DependencyProvider(LanguageServerDependencyProviderSinglePath):
         """
-        Download and extract the AL extension from VS Code marketplace.
-
-        The VS Code marketplace packages extensions as .vsix files (which are ZIP archives).
-        This method downloads the VSIX file and extracts it to get the language server binaries.
-
-        Note:
-            The download includes progress tracking and proper user-agent headers
-            to ensure compatibility with the VS Code marketplace.
-
+        Provides the language server which is part of the AL extension for VS Code, downloading the extension if necessary.
         """
-        try:
-            log.info(f"Downloading AL extension from {url}")
-            os.makedirs(target_dir, exist_ok=True)
-            FileUtils.download_and_extract_archive_verified(
-                url,
-                target_dir,
-                "zip",
-                expected_sha256=expected_sha256,
-                allowed_hosts=AL_EXTENSION_ALLOWED_HOSTS,
+
+        @override
+        def _get_or_install_core_dependency(self) -> str:
+            # find existing extension or download if needed
+            extension_path = self._find_al_extension()
+            if extension_path is None:
+                log.info("AL extension not found on disk, attempting to download...")
+                extension_path = self._download_and_install_al_extension()
+            if extension_path is None:
+                raise RuntimeError(
+                    "Failed to locate or download AL Language Server. Please either:\n"
+                    "1. Set AL_EXTENSION_PATH environment variable to the AL extension directory\n"
+                    "2. Install the AL extension in VS Code (ms-dynamics-smb.al)\n"
+                    "3. Ensure internet connection for automatic download"
+                )
+
+            # find the executable, tolerating the layouts of the different extension versions
+            system = platform.system()
+            candidates = self._get_executable_path_candidates(extension_path, system)
+            executable_path = next((path for path in candidates if os.path.isfile(path)), None)
+            if executable_path is None:
+                raise RuntimeError(
+                    "AL Language Server executable not found. Looked for:\n" + "\n".join(f"  - {path}" for path in candidates)
+                )
+
+            # make sure executable has proper permissions on Unix-like systems
+            if system in ["Linux", "Darwin"]:
+                st = os.stat(executable_path)
+                os.chmod(executable_path, st.st_mode | stat.S_IEXEC)
+                log.debug(f"Set execute permission on: {executable_path}")
+
+            log.info(f"Using AL Language Server executable: {executable_path}")
+            return executable_path
+
+        @override
+        def _create_launch_command(self, core_path: str) -> list[str]:
+            # the AL Language Server uses stdio for LSP communication by default
+            return [core_path]
+
+        def _get_version(self) -> str:
+            """
+            :return: the version of the extension which is downloaded
+            """
+            return self._custom_settings.get("al_extension_version", DEFAULT_AL_EXTENSION_VERSION)
+
+        def _find_al_extension(self) -> str | None:
+            """
+            Find AL extension in various locations.
+
+            Search order:
+            1. Environment variable (AL_EXTENSION_PATH)
+            2. Default download location (~/.serena/ls_resources/al-extension)
+            3. VS Code installed extensions
+
+            Returns:
+                Path to AL extension directory or None if not found
+
+            """
+            # Check environment variable
+            env_path = os.environ.get("AL_EXTENSION_PATH")
+            if env_path and os.path.exists(env_path):
+                log.debug(f"Found AL extension via AL_EXTENSION_PATH: {env_path}")
+                return env_path
+            elif env_path:
+                log.warning(f"AL_EXTENSION_PATH set but directory not found: {env_path}")
+
+            # Check the resolved-version download location (versioned for non-INITIAL, legacy "al-extension" for INITIAL)
+            al_extension_version = self._get_version()
+            default_path = os.path.join(self._ls_resources_dir, _al_extension_dirname(al_extension_version), "extension")
+            if os.path.exists(default_path):
+                log.debug(f"Found AL extension in default location: {default_path}")
+                return default_path
+
+            # Search VS Code extensions
+            vscode_path = self._find_al_extension_in_vscode()
+            if vscode_path:
+                log.debug(f"Found AL extension in VS Code: {vscode_path}")
+                return vscode_path
+
+            log.debug("AL extension not found in any known location")
+            return None
+
+        def _download_and_install_al_extension(self) -> str | None:
+            """
+            Download and install AL extension from VS Code marketplace.
+
+            Returns:
+                Path to installed extension or None if download failed
+
+            """
+            al_extension_version = self._get_version()
+            al_extension_dir = os.path.join(self._ls_resources_dir, _al_extension_dirname(al_extension_version))
+            al_extension_url = (
+                "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/ms-dynamics-smb/"
+                f"vsextensions/al/{al_extension_version}/vspackage"
             )
-            log.info("AL extension extracted successfully")
-            return True
 
-        except Exception as e:
-            log.error(f"Error downloading/extracting AL extension: {e}")
-            return False
+            log.info(f"Downloading AL extension from: {al_extension_url}")
 
-    @classmethod
-    def _setup_runtime_dependencies(cls, config: LanguageServerConfig, solidlsp_settings: SolidLSPSettings) -> list[str]:
-        """
-        Setup runtime dependencies for AL Language Server and return the command to start the server.
-
-        This method handles the complete setup process:
-        1. Checks for existing AL extension installations
-        2. Downloads from VS Code marketplace if not found
-        3. Configures executable permissions on Unix systems
-        4. Returns the properly formatted command string
-
-        The executable lives in the extension's `bin` directory, whose internal layout depends on
-        the extension version; see `_get_executable_path_candidates`.
-        """
-        system = platform.system()
-
-        # Find existing extension or download if needed
-        extension_path = cls._find_al_extension(solidlsp_settings)
-        if extension_path is None:
-            log.info("AL extension not found on disk, attempting to download...")
-            extension_path = cls._download_and_install_al_extension(solidlsp_settings)
-
-        if extension_path is None:
-            raise RuntimeError(
-                "Failed to locate or download AL Language Server. Please either:\n"
-                "1. Set AL_EXTENSION_PATH environment variable to the AL extension directory\n"
-                "2. Install the AL extension in VS Code (ms-dynamics-smb.al)\n"
-                "3. Ensure internet connection for automatic download"
-            )
-
-        # Build the executable path, tolerating the layouts of the different extension versions
-        candidates = cls._get_executable_path_candidates(extension_path, system)
-        executable_path = next((path for path in candidates if os.path.isfile(path)), None)
-
-        if executable_path is None:
-            raise RuntimeError("AL Language Server executable not found. Looked for:\n" + "\n".join(f"  - {path}" for path in candidates))
-
-        # Prepare and return the executable command
-        return cls._prepare_executable(executable_path, system)
-
-    @classmethod
-    def _find_al_extension(cls, solidlsp_settings: SolidLSPSettings) -> str | None:
-        """
-        Find AL extension in various locations.
-
-        Search order:
-        1. Environment variable (AL_EXTENSION_PATH)
-        2. Default download location (~/.serena/ls_resources/al-extension)
-        3. VS Code installed extensions
-
-        Returns:
-            Path to AL extension directory or None if not found
-
-        """
-        # Check environment variable
-        env_path = os.environ.get("AL_EXTENSION_PATH")
-        if env_path and os.path.exists(env_path):
-            log.debug(f"Found AL extension via AL_EXTENSION_PATH: {env_path}")
-            return env_path
-        elif env_path:
-            log.warning(f"AL_EXTENSION_PATH set but directory not found: {env_path}")
-
-        # Check the resolved-version download location (versioned for non-INITIAL, legacy "al-extension" for INITIAL)
-        al_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.AL)
-        al_extension_version = al_settings.get("al_extension_version", DEFAULT_AL_EXTENSION_VERSION)
-        default_path = os.path.join(cls.ls_resources_dir(solidlsp_settings), _al_extension_dirname(al_extension_version), "extension")
-        if os.path.exists(default_path):
-            log.debug(f"Found AL extension in default location: {default_path}")
-            return default_path
-
-        # Search VS Code extensions
-        vscode_path = cls._find_al_extension_in_vscode()
-        if vscode_path:
-            log.debug(f"Found AL extension in VS Code: {vscode_path}")
-            return vscode_path
-
-        log.debug("AL extension not found in any known location")
-        return None
-
-    @classmethod
-    def _download_and_install_al_extension(cls, solidlsp_settings: SolidLSPSettings) -> str | None:
-        """
-        Download and install AL extension from VS Code marketplace.
-
-        Returns:
-            Path to installed extension or None if download failed
-
-        """
-        al_settings = solidlsp_settings.get_ls_specific_settings(LanguageServerId.AL)
-        al_extension_version = al_settings.get("al_extension_version", DEFAULT_AL_EXTENSION_VERSION)
-        al_extension_dir = os.path.join(cls.ls_resources_dir(solidlsp_settings), _al_extension_dirname(al_extension_version))
-        al_extension_url = (
-            "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/ms-dynamics-smb/"
-            f"vsextensions/al/{al_extension_version}/vspackage"
-        )
-
-        log.info(f"Downloading AL extension from: {al_extension_url}")
-
-        if cls._download_al_extension(al_extension_url, al_extension_dir, _al_extension_sha(al_extension_version)):
-            extension_path = os.path.join(al_extension_dir, "extension")
-            if os.path.exists(extension_path):
-                log.info("AL extension downloaded and installed successfully")
-                return extension_path
+            if self._download_al_extension(al_extension_url, al_extension_dir, _al_extension_sha(al_extension_version)):
+                extension_path = os.path.join(al_extension_dir, "extension")
+                if os.path.exists(extension_path):
+                    log.info("AL extension downloaded and installed successfully")
+                    return extension_path
+                else:
+                    log.error(f"Download completed but extension not found at: {extension_path}")
             else:
-                log.error(f"Download completed but extension not found at: {extension_path}")
-        else:
-            log.error("Failed to download AL extension from marketplace")
+                log.error("Failed to download AL extension from marketplace")
 
-        return None
+            return None
 
-    @classmethod
-    def _get_executable_path_candidates(cls, extension_path: str, system: str) -> list[str]:
-        """
-        Build the candidate paths of the language server executable for the given platform.
+        @classmethod
+        def _download_al_extension(cls, url: str, target_dir: str, expected_sha256: str | None) -> bool:
+            """
+            Download and extract the AL extension from VS Code marketplace.
 
-        The AL extension has shipped the executable in two layouts: in the builds up to at least
-        18.0.2242655 it lies in a platform-specific subdirectory of `bin` (`bin/win32/...exe` on
-        Windows), whereas in build 18.0.2732683 the platform subdirectories are gone and it lies
-        directly in `bin`. Both are queried because the build that Serena downloads and the build
-        that the user has installed in VS Code need not be the same.
+            The VS Code marketplace packages extensions as .vsix files (which are ZIP archives).
+            This method downloads the VSIX file and extracts it to get the language server binaries.
 
-        Args:
-            extension_path: Path to AL extension directory
-            system: Operating system name
+            Note:
+                The download includes progress tracking and proper user-agent headers
+                to ensure compatibility with the VS Code marketplace.
 
-        Returns:
-            Candidate paths to the executable, the platform subdirectory layout first
+            """
+            try:
+                log.info(f"Downloading AL extension from {url}")
+                os.makedirs(target_dir, exist_ok=True)
+                FileUtils.download_and_extract_archive_verified(
+                    url,
+                    target_dir,
+                    "zip",
+                    expected_sha256=expected_sha256,
+                    allowed_hosts=AL_EXTENSION_ALLOWED_HOSTS,
+                )
+                log.info("AL extension extracted successfully")
+                return True
 
-        """
-        if system == "Windows":
-            platform_dir, executable_name = "win32", AL_HOST_EXECUTABLE_NAME + ".exe"
-        elif system == "Linux":
-            platform_dir, executable_name = "linux", AL_HOST_EXECUTABLE_NAME
-        elif system == "Darwin":
-            platform_dir, executable_name = "darwin", AL_HOST_EXECUTABLE_NAME
-        else:
-            raise RuntimeError(f"Unsupported platform: {system}")
-        return [
-            os.path.join(extension_path, "bin", platform_dir, executable_name),
-            os.path.join(extension_path, "bin", executable_name),
-        ]
+            except Exception as e:
+                log.error(f"Error downloading/extracting AL extension: {e}")
+                return False
 
-    @classmethod
-    def _prepare_executable(cls, executable_path: str, system: str) -> list[str]:
-        """
-        Prepare the executable by setting permissions and handling path quoting.
+        @classmethod
+        def _get_executable_path_candidates(cls, extension_path: str, system: str) -> list[str]:
+            """
+            Build the candidate paths of the language server executable for the given platform.
 
-        Args:
-            executable_path: Path to the executable
-            system: Operating system name
-            logger: Logger instance
+            The AL extension has shipped the executable in two layouts: in the builds up to at least
+            18.0.2242655 it lies in a platform-specific subdirectory of `bin` (`bin/win32/...exe` on
+            Windows), whereas in build 18.0.2732683 the platform subdirectories are gone and it lies
+            directly in `bin`. Both are queried because the build that Serena downloads and the build
+            that the user has installed in VS Code need not be the same.
 
-        Returns:
-            Properly formatted command string
+            Args:
+                extension_path: Path to AL extension directory
+                system: Operating system name
 
-        """
-        # Make sure executable has proper permissions on Unix-like systems
-        if system in ["Linux", "Darwin"]:
-            st = os.stat(executable_path)
-            os.chmod(executable_path, st.st_mode | stat.S_IEXEC)
-            log.debug(f"Set execute permission on: {executable_path}")
+            Returns:
+                Candidate paths to the executable, the platform subdirectory layout first
 
-        log.info(f"Using AL Language Server executable: {executable_path}")
-
-        # The AL Language Server uses stdio for LSP communication by default
-        return [executable_path]
-
-    @classmethod
-    def _get_language_server_command_fallback(cls) -> list[str]:
-        """
-        Get the command to start the AL language server.
-
-        Returns:
-            Command string to launch the AL language server
-
-        Raises:
-            RuntimeError: If AL extension cannot be found
-
-        """
-        # Check if AL extension path is configured via environment variable
-        al_extension_path = os.environ.get("AL_EXTENSION_PATH")
-
-        if not al_extension_path:
-            # Try to find the extension in the current working directory
-            # (for development/testing when extension is in the serena repo)
-            cwd_path = Path.cwd()
-            potential_extension = None
-
-            # Look for ms-dynamics-smb.al-* directories
-            for item in cwd_path.iterdir():
-                if item.is_dir() and item.name.startswith("ms-dynamics-smb.al-"):
-                    potential_extension = item
-                    break
-
-            if potential_extension:
-                al_extension_path = str(potential_extension)
-                log.debug(f"Found AL extension in current directory: {al_extension_path}")
+            """
+            if system == "Windows":
+                platform_dir, executable_name = "win32", AL_HOST_EXECUTABLE_NAME + ".exe"
+            elif system == "Linux":
+                platform_dir, executable_name = "linux", AL_HOST_EXECUTABLE_NAME
+            elif system == "Darwin":
+                platform_dir, executable_name = "darwin", AL_HOST_EXECUTABLE_NAME
             else:
-                # Try to find in common VS Code extension locations
-                al_extension_path = cls._find_al_extension_in_vscode()
+                raise RuntimeError(f"Unsupported platform: {system}")
+            return [
+                os.path.join(extension_path, "bin", platform_dir, executable_name),
+                os.path.join(extension_path, "bin", executable_name),
+            ]
 
-        if not al_extension_path:
-            raise RuntimeError(
-                "AL Language Server not found. Please either:\n"
-                "1. Set AL_EXTENSION_PATH environment variable to the VS Code AL extension directory\n"
-                "2. Install the AL extension in VS Code (ms-dynamics-smb.al)\n"
-                "3. Place the extension directory in the current working directory"
-            )
+        @classmethod
+        def _find_al_extension_in_vscode(cls) -> str | None:
+            """
+            Try to find AL extension in common VS Code extension locations.
 
-        # Determine platform-specific executable
-        system = platform.system()
-        if system == "Windows":
-            executable = os.path.join(al_extension_path, "bin", "win32", "Microsoft.Dynamics.Nav.EditorServices.Host.exe")
-        elif system == "Linux":
-            executable = os.path.join(al_extension_path, "bin", "linux", "Microsoft.Dynamics.Nav.EditorServices.Host")
-        elif system == "Darwin":
-            executable = os.path.join(al_extension_path, "bin", "darwin", "Microsoft.Dynamics.Nav.EditorServices.Host")
-        else:
-            raise RuntimeError(f"Unsupported platform: {system}")
+            Returns:
+                Path to AL extension directory or None if not found
 
-        # Verify executable exists
-        if not os.path.exists(executable):
-            raise RuntimeError(
-                f"AL Language Server executable not found at: {executable}\nPlease ensure the AL extension is properly installed."
-            )
+            """
+            home = Path.home()
+            possible_paths = []
 
-        # Make sure executable has proper permissions on Unix-like systems
-        if system in ["Linux", "Darwin"]:
-            st = os.stat(executable)
-            os.chmod(executable, st.st_mode | stat.S_IEXEC)
+            # Common VS Code extension paths
+            if platform.system() == "Windows":
+                possible_paths.extend(
+                    [
+                        home / ".vscode" / "extensions",
+                        home / ".vscode-insiders" / "extensions",
+                        Path(os.environ.get("APPDATA", "")) / "Code" / "User" / "extensions",
+                        Path(os.environ.get("APPDATA", "")) / "Code - Insiders" / "User" / "extensions",
+                    ]
+                )
+            else:
+                possible_paths.extend(
+                    [
+                        home / ".vscode" / "extensions",
+                        home / ".vscode-server" / "extensions",
+                        home / ".vscode-insiders" / "extensions",
+                    ]
+                )
 
-        log.info(f"Using AL Language Server executable: {executable}")
+            for base_path in possible_paths:
+                if base_path.exists():
+                    log.debug(f"Searching for AL extension in: {base_path}")
+                    # Look for AL extension directories
+                    for item in base_path.iterdir():
+                        if item.is_dir() and item.name.startswith("ms-dynamics-smb.al-"):
+                            log.debug(f"Found AL extension at: {item}")
+                            return str(item)
 
-        # The AL Language Server uses stdio for LSP communication (no --stdio flag needed)
-        return [executable]
-
-    @classmethod
-    def _find_al_extension_in_vscode(cls) -> str | None:
-        """
-        Try to find AL extension in common VS Code extension locations.
-
-        Returns:
-            Path to AL extension directory or None if not found
-
-        """
-        home = Path.home()
-        possible_paths = []
-
-        # Common VS Code extension paths
-        if platform.system() == "Windows":
-            possible_paths.extend(
-                [
-                    home / ".vscode" / "extensions",
-                    home / ".vscode-insiders" / "extensions",
-                    Path(os.environ.get("APPDATA", "")) / "Code" / "User" / "extensions",
-                    Path(os.environ.get("APPDATA", "")) / "Code - Insiders" / "User" / "extensions",
-                ]
-            )
-        else:
-            possible_paths.extend(
-                [
-                    home / ".vscode" / "extensions",
-                    home / ".vscode-server" / "extensions",
-                    home / ".vscode-insiders" / "extensions",
-                ]
-            )
-
-        for base_path in possible_paths:
-            if base_path.exists():
-                log.debug(f"Searching for AL extension in: {base_path}")
-                # Look for AL extension directories
-                for item in base_path.iterdir():
-                    if item.is_dir() and item.name.startswith("ms-dynamics-smb.al-"):
-                        log.debug(f"Found AL extension at: {item}")
-                        return str(item)
-
-        return None
+            return None
 
     def _create_base_initialize_params(self) -> dict:
         """

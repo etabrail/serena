@@ -50,11 +50,9 @@ class ProcessLaunchInfo:
     This class is used to store the information required to launch a (language server) process.
     """
 
-    cmd: str | list[str]
+    cmd: list[str]
     """
-    the command used to launch the process.
-    Specification as a list is preferred (as it is more robust and avoids incorrect quoting of arguments);
-    the string variant is supported for backward compatibility only
+    the command used to launch the process, consisting of the executable and its arguments
     """
 
     env: dict[str, str] = dataclasses.field(default_factory=dict)

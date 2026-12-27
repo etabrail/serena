@@ -4,13 +4,13 @@ The AL extension ships the executable in two different directory layouts dependi
 so both must be resolved without downloading the extension (see #2069).
 """
 
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from solidlsp.language_servers.al_language_server import ALLanguageServer
-from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
 
 pytestmark = pytest.mark.al
@@ -36,13 +36,13 @@ def _create_host(extension_root: Path, system: str, *, layout: str) -> Path:
     return host_path
 
 
-def _setup(extension_root: Path, system: str) -> str:
+def _setup(extension_root: Path, system: str) -> list[str]:
     with (
         patch("solidlsp.language_servers.al_language_server.platform.system", return_value=system),
-        patch.object(ALLanguageServer, "_find_al_extension", return_value=str(extension_root)),
+        patch.dict(os.environ, {"AL_EXTENSION_PATH": str(extension_root)}),
     ):
-        config = LanguageServerConfig(ls_id=LanguageServerId.AL)
-        return ALLanguageServer._setup_runtime_dependencies(config, SolidLSPSettings())
+        provider = ALLanguageServer.DependencyProvider(SolidLSPSettings.CustomLSSettings({}), str(extension_root / "ls_resources"))
+        return provider.create_launch_command()
 
 
 @pytest.mark.parametrize("system", sorted(_PLATFORM_SUBDIR))

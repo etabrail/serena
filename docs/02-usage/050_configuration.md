@@ -338,9 +338,8 @@ ls_specific_settings:
 (override-ls-path)=
 #### Customizing the Language Server Launch Command
 
-Most of Serena's language servers construct the command that launches the language server process from
-a *base command* or a *core dependency*.
-For these language servers, the following settings can be used to customize the launch command:
+Serena constructs the command that launches a language server process from a *base command* or a *core dependency*.
+The following settings can be used to customize the launch command:
 
 | Setting                                    | Description                                                                                                                                                                                                                                                                                                                                           |
 |--------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -362,12 +361,10 @@ ls_specific_settings:
     ls_extra_args: ["--log-level=debug"]
 ```
 
-These settings are supported by all language servers whose dependency provider derives from
-`LanguageServerDependencyProviderBaseCommand`, and `ls_path` is additionally exposed by some implementations explicitly.
-Common examples include: `ansible`, `bash`, `bsl`, `clojure`, `cpp`, `cpp_ccls`, `hlsl`, `html`, `kotlin`, `lean4`, `luau`, `markdown`, `php`,
-`nix`, `php_phpactor`, `python`, `rust`, `scss`, `solidity`, `systemverilog`, `toml`, `typescript`, and `yaml`.
+These settings are supported for all languages except `csharp`, `vbnet`, `java`, `matlab` and `gdscript`,
+for which only the settings that are described in the respective section below apply.
 
-If `ls_path` is set, Serena's managed download or install is bypassed for that language server.
+If `ls_path` is set, Serena's managed download or install is bypassed for that language server, as is the search for an existing installation.
 In that case, any server-specific version or registry settings do not apply.
 
 (override-init-options)=

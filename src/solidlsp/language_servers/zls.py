@@ -6,15 +6,15 @@ Provides Zig specific instantiation of the LanguageServer class using ZLS (Zig L
 import logging
 import os
 import platform
-import shutil
 
 from overrides import override
 
+from solidlsp.dependency_provider import LanguageServerDependencyProvider
+from solidlsp.language_servers.system_command import LanguageServerDependencyProviderSystemCommand, SystemCommand
 from solidlsp.ls import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig
-from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.settings import SolidLSPSettings
-from solidlsp.util.subprocess_util import subprocess_run
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +23,22 @@ class ZigLanguageServer(SolidLanguageServer):
     """
     Provides Zig specific instantiation of the LanguageServer class using ZLS.
     """
+
+    ZIG = SystemCommand(
+        product_name="Zig",
+        names=("zig",),
+        check_args=("version",),
+        installation_hint="Please install Zig from https://ziglang.org/download/ and make sure that it is in your PATH.",
+    )
+    ZLS = SystemCommand(
+        product_name="ZLS (Zig Language Server)",
+        names=("zls",),
+        installation_hint="Please install ZLS from https://github.com/zigtools/zls and make sure that it is in your PATH.\n"
+        "You can install it via:\n"
+        "  - Package managers (brew install zls, scoop install zls, etc.)\n"
+        "  - Download pre-built binaries from GitHub releases\n"
+        "  - Build from source with: zig build -Doptimize=ReleaseSafe",
+    )
 
     _REQUIRED_SERVER_CAPABILITIES = ("textDocumentSync", "definitionProvider", "documentSymbolProvider", "referencesProvider")
     _IGNORED_DIRNAMES = (
@@ -34,71 +50,19 @@ class ZigLanguageServer(SolidLanguageServer):
         "dist",
     )
 
-    @staticmethod
-    def _get_zig_version() -> str | None:
-        """Get the installed Zig version or None if not found."""
-        try:
-            result = subprocess_run(["zig", "version"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @staticmethod
-    def _get_zls_version() -> str | None:
-        """Get the installed ZLS version or None if not found."""
-        try:
-            result = subprocess_run(["zls", "--version"], capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except FileNotFoundError:
-            return None
-        return None
-
-    @staticmethod
-    def _check_zls_installed() -> bool:
-        """Check if ZLS is installed in the system."""
-        return shutil.which("zls") is not None
-
-    @staticmethod
-    def _setup_runtime_dependency() -> bool:
-        """
-        Check if required Zig runtime dependencies are available.
-        Raises RuntimeError with helpful message if dependencies are missing.
-        """
-        # Check for Windows and provide error message
+    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
         if platform.system() == "Windows":
-            raise RuntimeError(
+            raise SolidLSPException(
                 "Windows is not supported by ZLS in this integration. Cross-file references don't work reliably on Windows. Reason unknown."
             )
 
-        zig_version = ZigLanguageServer._get_zig_version()
-        if not zig_version:
-            raise RuntimeError(
-                "Zig is not installed. Please install Zig from https://ziglang.org/download/ and make sure it is added to your PATH."
-            )
+        super().__init__(config, repository_root_path, "zig", solidlsp_settings)
 
-        if not ZigLanguageServer._check_zls_installed():
-            zls_version = ZigLanguageServer._get_zls_version()
-            if not zls_version:
-                raise RuntimeError(
-                    "Found Zig but ZLS (Zig Language Server) is not installed.\n"
-                    "Please install ZLS from https://github.com/zigtools/zls\n"
-                    "You can install it via:\n"
-                    "  - Package managers (brew install zls, scoop install zls, etc.)\n"
-                    "  - Download pre-built binaries from GitHub releases\n"
-                    "  - Build from source with: zig build -Doptimize=ReleaseSafe\n\n"
-                    "After installation, make sure 'zls' is added to your PATH."
-                )
-
-        return True
-
-    def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        self._setup_runtime_dependency()
-
-        super().__init__(config, repository_root_path, ProcessLaunchInfo(cmd="zls", cwd=repository_root_path), "zig", solidlsp_settings)
-        self.request_id = 0
+    @override
+    def _create_dependency_provider(self) -> LanguageServerDependencyProvider:
+        return LanguageServerDependencyProviderSystemCommand(
+            self._custom_settings, self._ls_resources_dir, self.ZLS, prerequisites=[self.ZIG]
+        )
 
     def _create_base_initialize_params(self) -> dict:
         """
@@ -112,7 +76,7 @@ class ZigLanguageServer(SolidLanguageServer):
             "initializationOptions": {
                 # ZLS specific options based on schema.json
                 # Critical paths for ZLS to understand the project
-                "zig_exe_path": shutil.which("zig"),  # Path to zig executable
+                "zig_exe_path": self.ZIG.find(),  # Path to zig executable
                 "zig_lib_path": None,  # Let ZLS auto-detect
                 "build_runner_path": None,  # Let ZLS use its built-in runner
                 "global_cache_path": None,  # Let ZLS use default cache

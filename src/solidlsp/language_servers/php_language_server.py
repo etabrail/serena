@@ -29,7 +29,7 @@ class PhpLanguageServer(SolidLanguageServer, ABC):
     )
 
     def __init__(self, config: LanguageServerConfig, repository_root_path: str, solidlsp_settings: SolidLSPSettings):
-        super().__init__(config, repository_root_path, None, "php", solidlsp_settings)
+        super().__init__(config, repository_root_path, "php", solidlsp_settings)
         self._ignore_vendor = bool(self._custom_settings.get("ignore_vendor", True))
 
         # treat the additional extensions as PHP sources

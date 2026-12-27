@@ -188,7 +188,6 @@ class LanguageServerWithTypeScriptCompanion(SolidLanguageServer, ABC):
         super().__init__(
             config,
             repository_root_path,
-            None,
             language_id,
             solidlsp_settings,
             cache_version_raw_document_symbols=cache_version_raw_document_symbols,

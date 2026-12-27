@@ -56,7 +56,6 @@ class YamlLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "yaml",
             solidlsp_settings,
         )

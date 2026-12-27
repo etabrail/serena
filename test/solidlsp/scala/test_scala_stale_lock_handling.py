@@ -7,7 +7,6 @@ They use mocking to avoid requiring an actual Scala project or Metals server.
 
 import logging
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -36,20 +35,10 @@ class TestStaleLockHandling:
             raw_content="SERVER:localhost:9092:12345",
         )
 
-    @pytest.fixture
-    def mock_setup_dependencies(self) -> Any:
-        """Mock _setup_runtime_dependencies to avoid needing Java/Coursier."""
-        return patch.object(
-            ScalaLanguageServer,
-            "_setup_runtime_dependencies",
-            return_value=["/fake/metals"],
-        )
-
     def test_auto_clean_mode_cleans_stale_lock(
         self,
         tmp_path: Path,
         sample_lock_info: MetalsLockInfo,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test AUTO_CLEAN mode removes stale lock and proceeds."""
@@ -64,7 +53,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.cleanup_stale_lock",
                 cleanup_mock,
             ),
-            mock_setup_dependencies,
             patch.object(ScalaLanguageServer, "__init__", lambda self, *args, **kwargs: None),
         ):
             # Create instance without calling __init__
@@ -81,7 +69,6 @@ class TestStaleLockHandling:
         self,
         tmp_path: Path,
         sample_lock_info: MetalsLockInfo,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test WARN mode logs warning but does not clean up."""
@@ -96,7 +83,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.cleanup_stale_lock",
                 cleanup_mock,
             ),
-            mock_setup_dependencies,
             caplog.at_level(logging.WARNING),
         ):
             ls = object.__new__(ScalaLanguageServer)
@@ -114,7 +100,6 @@ class TestStaleLockHandling:
         self,
         tmp_path: Path,
         sample_lock_info: MetalsLockInfo,
-        mock_setup_dependencies: Any,
     ) -> None:
         """Test FAIL mode raises MetalsStaleLockError."""
         from solidlsp.ls_exceptions import MetalsStaleLockError
@@ -124,7 +109,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.check_metals_db_status",
                 return_value=(MetalsDbStatus.STALE_LOCK, sample_lock_info),
             ),
-            mock_setup_dependencies,
             pytest.raises(MetalsStaleLockError) as exc_info,
         ):
             ls = object.__new__(ScalaLanguageServer)
@@ -137,7 +121,6 @@ class TestStaleLockHandling:
     def test_active_instance_logs_info_when_enabled(
         self,
         tmp_path: Path,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test ACTIVE_INSTANCE logs info message when log_multi_instance_notice is true."""
@@ -154,7 +137,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.check_metals_db_status",
                 return_value=(MetalsDbStatus.ACTIVE_INSTANCE, active_lock_info),
             ),
-            mock_setup_dependencies,
             caplog.at_level(logging.INFO),
         ):
             ls = object.__new__(ScalaLanguageServer)
@@ -175,7 +157,6 @@ class TestStaleLockHandling:
     def test_active_instance_silent_when_notice_disabled(
         self,
         tmp_path: Path,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test ACTIVE_INSTANCE does not log when log_multi_instance_notice is false."""
@@ -192,7 +173,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.check_metals_db_status",
                 return_value=(MetalsDbStatus.ACTIVE_INSTANCE, active_lock_info),
             ),
-            mock_setup_dependencies,
             caplog.at_level(logging.INFO),
         ):
             ls = object.__new__(ScalaLanguageServer)
@@ -213,7 +193,6 @@ class TestStaleLockHandling:
     def test_no_database_proceeds_silently(
         self,
         tmp_path: Path,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test NO_DATABASE status proceeds without any special handling."""
@@ -222,7 +201,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.check_metals_db_status",
                 return_value=(MetalsDbStatus.NO_DATABASE, None),
             ),
-            mock_setup_dependencies,
             caplog.at_level(logging.DEBUG),
         ):
             ls = object.__new__(ScalaLanguageServer)
@@ -238,7 +216,6 @@ class TestStaleLockHandling:
     def test_no_lock_proceeds_silently(
         self,
         tmp_path: Path,
-        mock_setup_dependencies: Any,
         caplog: LogCaptureFixture,
     ) -> None:
         """Test NO_LOCK status proceeds without any special handling."""
@@ -247,7 +224,6 @@ class TestStaleLockHandling:
                 "solidlsp.util.metals_db_utils.check_metals_db_status",
                 return_value=(MetalsDbStatus.NO_LOCK, None),
             ),
-            mock_setup_dependencies,
             caplog.at_level(logging.DEBUG),
         ):
             ls = object.__new__(ScalaLanguageServer)

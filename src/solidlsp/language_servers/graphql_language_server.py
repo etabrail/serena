@@ -89,7 +89,6 @@ class GraphQLLanguageServer(SolidLanguageServer):
         super().__init__(
             config,
             repository_root_path,
-            None,
             "graphql",
             solidlsp_settings,
         )
