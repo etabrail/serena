@@ -934,11 +934,18 @@ class CodeActionItem:
 
 @dataclass(frozen=True)
 class MutationPlan(WorkspaceEditPlan):
-    """A server-issued workspace edit with a mandatory freshness token and one immutable decoding."""
+    """
+    A server-issued workspace edit with a mandatory freshness token and one immutable decoding.
+
+    The unresolved candidates are places which the edit leaves unchanged and which need a check by the user,
+    because the server could not verify them.
+    """
 
     plan_token: MutationPlanToken
     operations: tuple[MutationOperation, ...] = ()
     summary: str | None = None
+    unresolved_candidates: tuple[NavigationUnresolvedCandidate, ...] = ()
+    dropped_diagnostics: tuple[DroppedNavigationDiagnostic, ...] = ()
 
 
 MutationDecision = Literal["partial", "unsupported", "rejected"]

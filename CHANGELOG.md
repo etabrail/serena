@@ -164,6 +164,12 @@ Status of the `main` branch. Changes prior to the next official version change w
     without a warning. Both now refuse when such a file uses the function, class or static method, and name the file.
     The default server download includes the check, whereas a server configured via
     `server_script` or `server_archive` has to be updated; protocol version 56 is unchanged.
+  - MATLAB `rename_symbol` no longer refuses to rename a function or class because of any dynamic call, unresolved script
+    or search path change in the project. It renames the symbol if the files with such places never mention it, and lists
+    them for a check, along with remaining text which contains the old name. This includes test classes, which could not be
+    renamed at all. Renaming class members or local functions and deleting are unchanged.
+    The default server download does not include this yet, so a newer server has to be configured via
+    `server_script` or `server_archive`; protocol version 56 is unchanged.
   - **Breaking:** MATLAB support requires MATLAB R2026a or later (previously R2021b) and is tested on Windows and Linux only.
     With an older release, `rename_symbol` and `safe_delete_symbol` refuse and search results are marked as incomplete.
     The default server download is now the release `protocol-v56.2`, which enforces this. A server configured via

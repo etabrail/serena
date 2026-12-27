@@ -486,6 +486,8 @@ class CodeEditor(Generic[TSymbol], ABC):
 
 
 class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
+    _MAX_PLACES_TO_CHECK = 20
+
     def __init__(self, symbol_retriever: LanguageServerSymbolRetriever):
         super().__init__(project=symbol_retriever.project)
         self._symbol_retriever = symbol_retriever
@@ -2393,7 +2395,11 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         return len(apply_res.executed_operations)
 
     @staticmethod
-    def _format_mutation_refusal(name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
+    def _format_evidence_heading(label: str, count: int, hidden: int) -> str:
+        return f"{label} ({count + hidden})" + (f" hidden={hidden}" if hidden else "")
+
+    @classmethod
+    def _format_mutation_refusal(cls, name_path: str, refusal: RenameRefusal | SafeDeleteRefusal) -> str:
         """Report the decision and count all evidence before selecting admitted examples."""
         action = "rename" if isinstance(refusal, RenameRefusal) else "delete"
         details = [f"Cannot safely {action} {name_path} ({refusal.code}). {refusal.reason}"]
@@ -2402,13 +2408,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         elif refusal.scan == "partial" and refusal.reason_code != "references_incomplete":
             details.append("Reference scan was partial.")
 
-        def heading(label: str, count: int, hidden: int) -> str:
-            return f"{label} ({count + hidden})" + (f" hidden={hidden}" if hidden else "")
-
         # preserve the refusal even when project rules withhold every blocker
         hidden_sites = len(refusal.dropped_sites)
         if refusal.blocking_sites or hidden_sites:
-            label = heading("Blocking references", len(refusal.blocking_sites), hidden_sites)
+            label = cls._format_evidence_heading("Blocking references", len(refusal.blocking_sites), hidden_sites)
             examples = refusal.blocking_sites if isinstance(refusal, SafeDeleteRefusal) else refusal.blocking_sites[:5]
             if examples:
                 label += " by zero-based line and UTF-16 column"
@@ -2420,7 +2423,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         if isinstance(refusal, RenameRefusal):
             hidden_collisions = len(refusal.dropped_collisions)
             if refusal.collisions or hidden_collisions:
-                label = heading("Collisions", len(refusal.collisions), hidden_collisions)
+                label = cls._format_evidence_heading("Collisions", len(refusal.collisions), hidden_collisions)
                 examples = refusal.collisions[:5]
                 if any(isinstance(c, RenameSiteConflict | RenameBindingConflict) for c in examples):
                     label += " by zero-based line and UTF-16 column"
@@ -2446,10 +2449,10 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             ("Skipped files", refusal.skipped_files, refusal.hidden_count("skipped_files")),
         ):
             if paths or dropped:
-                details.append(heading(label, len(paths), dropped) + (f" {', '.join(paths[:5])}" if paths else ""))
+                details.append(cls._format_evidence_heading(label, len(paths), dropped) + (f" {', '.join(paths[:5])}" if paths else ""))
         hidden = refusal.hidden_count("unresolved_candidates")
         if refusal.unresolved_candidates or hidden:
-            label = heading("Unresolved candidates", len(refusal.unresolved_candidates), hidden)
+            label = cls._format_evidence_heading("Unresolved candidates", len(refusal.unresolved_candidates), hidden)
             if refusal.unresolved_candidates:
                 candidate = refusal.unresolved_candidates[0]
                 label += f" including {candidate.expression}. {candidate.reason}"
@@ -2466,6 +2469,29 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         except (ValueError, OSError):
             pass
         return raw_path
+
+    def _format_places_to_check(self, plan: MutationPlan) -> str:
+        """List the unverified places which a rename left unchanged, using the paths after the rename."""
+        count, hidden = len(plan.unresolved_candidates), len(plan.dropped_diagnostics)
+        details = [
+            self._format_evidence_heading("Places to check", count, hidden)
+            + " by zero-based line. They were left unchanged because MATLAB could not verify whether they use the old name."
+        ]
+        moves = [
+            [Path(self._format_path_for_summary(PathUtils.uri_to_path(uri))) for uri in (operation.old_uri, operation.new_uri)]
+            for operation in plan.operations
+            if isinstance(operation, ResourceRename)
+        ]
+        for candidate in plan.unresolved_candidates[: self._MAX_PLACES_TO_CHECK]:
+            assert candidate.relative_path is not None, "Admitted candidates have a relative path"
+            path = Path(candidate.relative_path)
+            for old_path, new_path in moves:
+                if path.is_relative_to(old_path):
+                    path = new_path / path.relative_to(old_path)
+            details.append(f"{path.as_posix()}:{candidate.range.start.line} {candidate.expression}")
+        if count > self._MAX_PLACES_TO_CHECK:
+            details.append(f"... and {count - self._MAX_PLACES_TO_CHECK} more")
+        return "\n".join(details)
 
     def _format_operation_for_summary(self, operation: str) -> str:
         """Format one executed workspace-edit operation using repo-relative paths when possible."""
@@ -2592,6 +2618,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             )
 
         msg = f"Successfully renamed '{name_path}' to '{new_name}' ({num_changes} changes applied)"
+        if isinstance(plan, MutationPlan) and (plan.unresolved_candidates or plan.dropped_diagnostics):
+            msg += "\n" + self._format_places_to_check(plan)
         return msg
 
     @dataclass(frozen=True, kw_only=True)

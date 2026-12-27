@@ -1047,6 +1047,11 @@ or legacy `source`/`isDeclaration` site records are rejected as protocol errors.
 
 A MATLAB rename or safe delete returns a summary of the changes or a reason for refusal.
 If the analysis is incomplete, the message includes known blockers, rename collisions and unresolved candidates together.
+An incomplete analysis does not prevent renaming a function or class (as opposed to a class member or a local function) if
+nothing indicates that the unresolved candidates involve it: their files never mention its name, the workspace contains no second
+definition, and no text could pass its name to a dynamic call or, for a class, to a function such as `isa`. The summary then lists
+the candidates as places to check, along with any other text which contains the old name if it belongs to a class or if there are
+dynamic calls. `MutationPlan.unresolved_candidates` contains the same places.
 Both operations also check the code of App Designer apps (`.mlapp`) and live scripts (`.mlx`), which Serena never edits.
 They are refused if such a file uses the function, class or static method, or if its code cannot be read.
 Names that an app assembles at runtime are not detected, and reference searches do not list uses in these files.

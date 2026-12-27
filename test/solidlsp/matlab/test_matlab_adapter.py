@@ -4072,6 +4072,7 @@ def test_matlab_plan_rename_surfaces_collisions_and_rejects_malformed_payloads(t
         {"outcome": "bogus"},
         {"outcome": "planned", "workspaceEdit": valid_edit, "planToken": {**valid_token, "openedForPlanningUris": []}},
         {"outcome": "planned", "workspaceEdit": valid_edit, "planToken": valid_token, "code": "partial"},
+        {"outcome": "planned", "workspaceEdit": valid_edit, "planToken": valid_token, "unresolvedCandidates": [{}]},
         # plans with forbidden diagnostic fields
         {"outcome": "planned", "reason": "nope", "workspaceEdit": valid_edit, "planToken": valid_token},
         {

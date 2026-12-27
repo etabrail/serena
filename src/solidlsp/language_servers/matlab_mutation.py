@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from solidlsp import ls_types
+from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths
 from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_refusal import MatlabMutationRefusal
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
@@ -161,7 +162,8 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
         return tuple(uris)
 
     def _parse_plan(self, payload: dict[str, Any], kind: Literal["rename", "delete"]) -> MutationPlan:
-        self._require_allowed(payload, {"outcome", "workspaceEdit", "planToken", "summary"})
+        fields = {"outcome", "workspaceEdit", "planToken", "summary"}
+        self._require_allowed(payload, fields | {"unresolvedCandidates"} if kind == "rename" else fields)
         summary = payload.get("summary")
         if "summary" in payload and not isinstance(summary, str):
             raise self._invalid("summary must be a string")
@@ -213,11 +215,18 @@ class MatlabAuthoritativeMutations(AuthoritativeMutations):
                         ignore_if_not_exists=cast(bool, values.get("ignoreIfNotExists", False)),
                     )
                 )
+
+        # apply the project rules to the places which need a check
+        unresolved = MatlabCandidateDiagnostics.parse(payload.get("unresolvedCandidates", []), self._METHOD)
+        paths = MatlabEvidencePaths(self._ls, ignore_unsupported_files=False)
+        candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved)
         return MutationPlan(
             workspace_edit=cast(ls_types.WorkspaceEdit, edit),
             plan_token=token,
             operations=tuple(operations),
             summary=summary,
+            unresolved_candidates=candidates.admitted,
+            dropped_diagnostics=candidates.dropped,
         )
 
     def _parse_text_edits(self, change: dict[str, Any]) -> DocumentTextEdit:

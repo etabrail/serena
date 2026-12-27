@@ -273,6 +273,82 @@ def _mutation_refusal(tmp_path: Path, operation: str, case: str) -> str:
     return message
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "source", "moved_relative_path"),
+    [
+        pytest.param("+pkgA/shared.m", "function shared()\n    disp('shared');\nend\n", "+pkgA/moved.m", id="function"),
+        pytest.param(
+            "+pkgA/@shared/shared.m",
+            "classdef shared\n    properties, Label = 'shared', end\nend\n",
+            "+pkgA/@moved/moved.m",
+            id="class_folder",
+        ),
+    ],
+)
+def test_runtime_matlab_rename_lists_places_to_check(tmp_path: Path, relative_path: str, source: str, moved_relative_path: str) -> None:
+    """A dynamic call which is unrelated as far as the source shows does not prevent a rename, but the message names it."""
+    _, harness, package = _resolve_server_repo_and_harness()
+    root, extra = tmp_path / "repo", tmp_path / "extra"
+    target, caller, dispatcher = root / relative_path, root / "caller.m", root / "dispatch.m"
+    hidden_dispatcher = extra / "ignored" / "hiddenDispatch.m"
+    for folder in (target.parent, hidden_dispatcher.parent):
+        folder.mkdir(parents=True)
+    files: list[dict[str, Any]] = []
+
+    def add_file(path: Path, source: str, **details: Any) -> None:
+        path.write_bytes(source.encode())
+        files.append({"uri": path.as_uri(), "source": source, "lifecycleState": "closed", **details})
+
+    def add_dispatcher(path: Path) -> None:
+        name = path.stem
+        info = _caller_code_info(name, 2, [_make_raw_ident(1, 4, "feval")], ["task"], var_refs=[_make_raw_ident(1, 10, "task")])
+        add_file(path, f"function {name}(task)\n    feval(task);\nend\n", codeInfo=info)
+
+    if source.startswith("classdef"):
+        add_file(target, source, pkg="pkgA", classDefFolder=target.parent.as_uri())
+    else:
+        info = _caller_code_info("shared", 2, [_make_raw_ident(1, 4, "disp")], []) | {"package": "pkgA"}
+        add_file(target, source, codeInfo=info)
+    add_file(caller, "function caller()\n    pkgA.shared();\nend\n")
+    add_dispatcher(dispatcher)
+    add_dispatcher(hidden_dispatcher)
+
+    ls, _ = _launch_paired_navigation_server(
+        tmp_path,
+        repo_root=root,
+        fixture_payload={
+            "workspaceRootUri": root.as_uri(),
+            "workspaceFolderUris": [root.as_uri(), extra.as_uri()],
+            "indexWorkspace": True,
+            "files": files,
+            "pathMap": {"pkgA.shared": target.as_uri()},
+        },
+        stdio_harness=harness,
+        server_package_json=package,
+        ignored_paths=["ignored/**"],
+    )
+    try:
+        ls.start()
+        api = _make_navigation_api(ls)
+        project = api._get_project()
+        project.language_server_manager = None
+        project.project_config.encoding = "utf-8"
+        message = api._create_ls_code_editor().rename_symbol("shared", relative_path, "moved")
+    finally:
+        ls.stop()
+
+    # the edits cover the verified uses only
+    assert message.startswith("Successfully renamed 'shared' to 'moved'"), message
+    assert (root / moved_relative_path).read_bytes() == source.replace("shared", "moved", 1).encode()
+    assert caller.read_bytes() == b"function caller()\n    pkgA.moved();\nend\n"
+
+    # the message locates the other places after the rename, but does not reveal an ignored file
+    assert "Places to check (3) hidden=1" in message, message
+    assert "\ndispatch.m:1 feval(task)" in message, message
+    assert f"\n{moved_relative_path}:1 'shared'" in message, message
+    assert "hiddenDispatch" not in message, message
+
+
 @pytest.mark.parametrize("coverage", ["complete", "partial"])
 @pytest.mark.parametrize("operation", ["rename", "safeDelete"])
 def test_runtime_matlab_mutation_evidence(tmp_path: Path, operation: str, coverage: str) -> None:
