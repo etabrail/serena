@@ -168,11 +168,12 @@ Status of the `main` branch. Changes prior to the next official version change w
     or search path change in the project. It renames the symbol if the files with such places never mention it, and lists
     them for a check, along with remaining text which contains the old name. This includes test classes, which could not be
     renamed at all. Renaming class members or local functions and deleting are unchanged.
-    The default server download does not include this yet, so a newer server has to be configured via
-    `server_script` or `server_archive`; protocol version 56 is unchanged.
+    Renames are also faster, as the server looks up the names of all files with a single MATLAB call.
+    The default server download includes both, whereas a server configured via `server_script` or `server_archive`
+    has to be updated; protocol version 56 is unchanged.
   - **Breaking:** MATLAB support requires MATLAB R2026a or later (previously R2021b) and is tested on Windows and Linux only.
     With an older release, `rename_symbol` and `safe_delete_symbol` refuse and search results are marked as incomplete.
-    The default server download is now the release `protocol-v56.2`, which enforces this. A server configured via
+    The default server download is now the release `protocol-v56.3`, which enforces this. A server configured via
     `server_script` or `server_archive` has to be updated; protocol version 56 is unchanged.
   - MATLAB: bump the paired analysis protocol to version 56; closed diagnostic/evidence wire codes replace free-text server `reason` fields across `find_impacted_tests`, `find_referencing_symbols` unresolved owners, `find_field_path_usages`/`get_struct_shape` unresolved candidates, and `find_implementations` unresolved superclasses, with Serena deriving path-safe display explanations after project admission
   - MATLAB: add SHA-256-verified self-contained `server_archive` download/extraction support (`server_archive`, `server_archive_sha256`, `server_archive_allowed_hosts`) with a pinned zero-config `protocol-v56` release archive fallback, and unblock `initial_instructions` while the MATLAB engine starts asynchronously
