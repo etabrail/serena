@@ -22,6 +22,12 @@ def caller_indices(callers: int, spread_over: int) -> list[int]:
     return [i * (spread_over or callers) // callers for i in range(1, callers + 1)]
 
 
+def sweep_callers(files: int) -> dict[str, list[int]]:
+    """Space ten distinct callers across four targets with one to four hits."""
+    indices = iter(caller_indices(10, files))
+    return {name: [next(indices) for _ in range(count)] for count, name in enumerate(("callee", "pairFn", "tripleFn", "fourFn"), 1)}
+
+
 def make_project(
     root: Path,
     files: int,
@@ -33,16 +39,27 @@ def make_project(
     vary_columns: bool,
     alternate: bool = False,
     spread: bool = False,
+    mixed: bool = False,
+    sweep: bool = False,
 ) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
-    selected = set(caller_indices(callers, files if spread else 0))
+    selected: dict[int, str] = {}
+    if sweep:
+        for target, indices in sweep_callers(files).items():
+            if target != "callee":
+                (root / f"{target}.m").write_bytes(f"function y = {target}(x)\n    y = x + 1;\nend\n".encode())
+            selected.update(dict.fromkeys(indices, target))
+    else:
+        selected = dict.fromkeys(caller_indices(callers, files if spread else 0), "callee")
     if alternate:
         (root / "second.m").write_bytes(b"function y = second(x)\n    y = x + 2;\nend\n")
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
         indent = " " * (i + 3 if vary_columns else 4)
-        body = f"{indent}y = callee(x);\n" * sites if i in selected else "    y = x + 1;\n"
+        body = f"{indent}y = {selected[i]}(x);\n" * sites if i in selected else "    y = x + 1;\n"
+        if mixed and i and i % 128 == 1 and i not in selected:
+            body = "    folder = fileparts(mfilename('fullpath'));\n    y = x + numel(folder);\n    clear('folder');\n"
         if alternate and i in selected:
             body += f"{indent}y = second(x);\n" * sites
         source = f"function y = {name}(x)\n{body}end\n"
@@ -67,6 +84,7 @@ def run_worker(
     trace_gc: bool,
     alternate: bool,
     spread_over: int = 0,
+    sweep: bool = False,
 ) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
@@ -132,13 +150,15 @@ def run_worker(
             else:
                 nav = ls.get_authoritative_navigation()
                 queries = []
-                for offset, name in enumerate(("callee", "second") if alternate else ("callee",)):
+                targets = sweep_callers(spread_over) if sweep else {"callee": caller_indices(callers, spread_over)}
+                if alternate:
+                    targets["second"] = targets["callee"]
+                for name, indices in targets.items():
+                    offset = sites if name == "second" else 0
                     source, _ = nav.capture_source_view(f"{name}.m")
                     target = BoundNameTarget(source=source, selector=nav.parse_named_selector(name))
                     expected = [
-                        (f"caller{i:04}", offset * sites + line, i + 7 if vary_columns else 8)
-                        for i in caller_indices(callers, spread_over)
-                        for line in range(1, sites + 1)
+                        (f"caller{i:04}", offset + line, i + 7 if vary_columns else 8) for i in indices for line in range(1, sites + 1)
                     ]
                     queries.append((name, target, expected))
             send = ls.server.send_request
@@ -205,6 +225,12 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     if args.impact:
         workload["local_seeds"] = args.local_seeds
         workload["indirect"] = int(args.indirect)
+    if args.warmups != 4:
+        workload["warmups"] = args.warmups
+    if args.sweep:
+        workload["sweep"] = 1
+    if args.mixed:
+        workload["mixed"] = 1
     if args.spread:
         workload["spread"] = 1
     if args.alternate:
@@ -226,6 +252,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
             args.vary_columns,
             args.alternate,
             args.spread,
+            args.mixed,
+            args.sweep,
         )
         separate_sessions = args.matlab and not args.interleave_live
         groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
@@ -251,7 +279,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "vary" if args.vary_columns else "fixed",
                         "gc" if args.trace_gc else "plain",
                         "alternate" if args.alternate else "repeat",
-                        str(args.files if args.spread else 0),
+                        str(args.files if args.spread or args.sweep else 0),
+                        "sweep" if args.sweep else "fixed",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -260,13 +289,18 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                     assert worker.stdout.readline().strip() == "ready", label
                     workers.append((label, worker.stdin, worker.stdout))
 
-                # exclude four warmups, including the initial live workspace index
-                for i in range(-4, args.rounds):
+                # optionally include the first search and its workspace preparation
+                for i in range(-args.warmups, args.rounds):
+                    # reverse the sequence so each hit count sees both launch positions
+                    if args.sweep:
+                        query = (0, 1, 2, 3, 3, 2, 1, 0)[i % 8]
+                        workload["callers"] = query + 1
+                    else:
+                        query = i % 2 if args.alternate else 0
                     for position, (label, request, reply) in enumerate(workers, start=1):
-                        print(i, file=request, flush=True)
+                        print(query, file=request, flush=True)
                         sample = json.loads(reply.readline())
                         result = reply.readline()
-                        query = i % 2 if args.alternate else 0
                         assert result and references.setdefault(query, result) == result, (label, i)
                         if i >= 0:
                             order = session if separate_sessions else position
@@ -282,15 +316,18 @@ def main() -> None:
     parser.add_argument("--files", type=int, default=256, help="Number of functions besides the target, excluding tests and local seeds")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
+    parser.add_argument("--mixed", action="store_true", help="Include unrelated functions with path lookups and clear calls")
     parser.add_argument("--spread", action="store_true", help="Space caller names evenly across the directory")
     parser.add_argument("--vary-columns", action="store_true", help="Indent each caller differently to give every call a unique range")
     operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--sweep", action="store_true", help="Rotate one to four spread callers per target in one workspace")
     operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
     operation.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
+    parser.add_argument("--warmups", type=int, default=4, help="Number of untimed requests per worker")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
     parser.add_argument("--interleave-live", action="store_true", help="Keep one MATLAB session per pair and rotate queries each round")
@@ -315,6 +352,7 @@ if __name__ == "__main__":
             sys.argv[11] == "gc",
             sys.argv[12] == "alternate",
             int(sys.argv[13]),
+            sys.argv[14] == "sweep",
         )
     else:
         main()

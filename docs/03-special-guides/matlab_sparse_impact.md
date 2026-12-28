@@ -1,5 +1,7 @@
 # MATLAB sparse references and test impact
 
+See the [follow-up on one to four hits in large workspaces](matlab_few_hits.md).
+
 The updated pair cut median live latency **43.4%** for a reference
 search with one hit in each of 256 files. It cut latency **36.8%**
 for impact through 32 indirect callers and **30.0%** for 64 direct
