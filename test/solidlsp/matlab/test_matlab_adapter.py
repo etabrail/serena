@@ -689,7 +689,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 56}}
+    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 56}, "matlabReferenceRuns": True}
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -1000,10 +1000,14 @@ def _setup_refs_with_status_server(
     *,
     index_workspace: bool = True,
     ignored_paths: list[str] | None = None,
+    reference_runs: bool = False,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
+    caps = _valid_protocol_capabilities()
+    if reference_runs:
+        caps["experimental"]["matlabReferenceRuns"] = True
     language_server, server, _handlers = _start_mock_matlab_server(
         tmp_path,
-        _valid_protocol_capabilities(),
+        caps,
         custom_settings={"index_workspace": index_workspace},
         ignored_paths=ignored_paths,
     )
@@ -1902,9 +1906,10 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
             resolve(target)
 
 
-def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize("reference_runs", [False, True])
+def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp_path: pathlib.Path, reference_runs: bool) -> None:
     """A recursive call has the selected function as its physical owner."""
-    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=reference_runs)
     nav = ls.get_authoritative_navigation()
     path = root / "foo.m"
     entity = _v6_symbol_entity(
@@ -1918,9 +1923,13 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
     # reuse the response ID after an edit to the selected function
     for step, column in ((1, 0), (2, 0), (3, 4)):
         body = f"function foo(n)\nif n > 0\n{' ' * column}foo(n - {step});\nend\nend"
-        site = _reference_site("e0", 2)
-        site["span"]["start"]["character"] = column
-        site["span"]["end"]["character"] = column + 3
+        if reference_runs:
+            records = {"runs": [{"spans": [2, column, 2, column + 3], "ownerId": "e0", "role": "identifier"}]}
+        else:
+            site = _reference_site("e0", 2)
+            site["span"]["start"]["character"] = column
+            site["span"]["end"]["character"] = column + 3
+            records = {"sites": [site]}
         path.write_text(body, encoding="utf-8")
         target = nav.bind_name_target("foo.m", "/foo")
         server.send_request.return_value = {
@@ -1928,7 +1937,7 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "files": [{"revision": _v6_closed_source(path), "entities": [entity], "sites": [site]}],
+            "files": [{"revision": _v6_closed_source(path), "entities": [entity], **records}],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -1940,6 +1949,50 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
         assert (call.range.start.character, call.range.end.character) == (column, column + 3)
         assert call.owner.source_snapshot == result.target.source_snapshot == target.source
         assert call.owner.body is not None and call.owner.body.get_text() == body
+
+
+def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_path: pathlib.Path) -> None:
+    """Keep identical coordinates local to each file and preserve unresolved references."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=True)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    nav = ls.get_authoritative_navigation()
+    bound = nav.bind_name_target("foo.m", "/foo")
+    groups: list[dict[str, Any]] = [
+        {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "runs": []},
+    ]
+    for name in ("first", "second"):
+        path = root / f"{name}.m"
+        path.write_bytes(b"foo();\nfoo();\n")
+        groups.append(
+            {
+                "revision": _v6_closed_source(path),
+                "entities": [],
+                "runs": [{"spans": [0, 0, 0, 3, 1, 0, 1, 3], "role": "identifier", "ownerIssue": "ambiguous_callable"}],
+            }
+        )
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "files": groups,
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    result = nav.resolve_references(bound)
+    assert result.coverage.unresolved_owners == result.occurrences
+    assert [(site.relative_path, site.range.start.line, site.unresolved_owner_issue) for site in result.occurrences] == [
+        (name, line, "ambiguous_callable") for name in ("first.m", "second.m") for line in (0, 1)
+    ]
+
+    # check the negotiated format and range contract before project filtering
+    run = groups[1]["runs"][0]
+    for spans in ([], [0, 0, 0], [False, 0, 0, 3, 1, 0, 1, 3], [1, 0, 0, 3], [0, 0, 0, 3, 0, 0, 0, 3]):
+        groups[1]["runs"] = [{**run, "spans": spans}]
+        with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
+            nav.resolve_references(bound)
 
 
 def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -> None:
@@ -8654,7 +8707,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
         assert session.version == MATLAB_ANALYSIS_PROTOCOL_VERSION
-        assert init_res["capabilities"]["experimental"] == {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
+        assert session.reference_runs
+        assert init_res["capabilities"]["experimental"] == serena_client_caps["experimental"]
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",

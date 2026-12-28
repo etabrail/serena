@@ -137,10 +137,11 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         version: int
         index_workspace: bool
+        reference_runs: bool = False
 
         @classmethod
-        def client_experimental_capabilities(cls) -> dict[str, dict[str, int]]:
-            return {cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
+        def client_experimental_capabilities(cls) -> dict[str, dict[str, int] | bool]:
+            return {cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}, "matlabReferenceRuns": True}
 
         @classmethod
         def from_initialize_response(
@@ -215,7 +216,11 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "but did not advertise documentSymbolProvider."
                 )
 
-            return cls(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=index_workspace)
+            return cls(
+                version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
+                index_workspace=index_workspace,
+                reference_runs=experimental.get("matlabReferenceRuns") is True,
+            )
 
     @staticmethod
     def _parse_index_workspace_setting(custom_settings: SolidLSPSettings.CustomLSSettings | None) -> bool:

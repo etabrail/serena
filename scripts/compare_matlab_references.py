@@ -4,6 +4,7 @@
 
 import argparse
 import csv
+import gc
 import json
 import os
 import subprocess
@@ -35,7 +36,16 @@ def make_project(
 
 
 def run_worker(
-    root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int, trusted: bool, vary_columns: bool
+    root: Path,
+    server: Path,
+    callers: int,
+    sites: int,
+    matlab: str,
+    impact: bool,
+    local_seeds: int,
+    trusted: bool,
+    vary_columns: bool,
+    trace_gc: bool,
 ) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
@@ -46,6 +56,17 @@ def run_worker(
     from solidlsp.test_impact import TestImpactSeedSpec
 
     assert Path(solidlsp.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"].split(os.pathsep)[0]))
+    # time Python collections in the worker, including the JSON reader thread
+    pauses: list[int] = []
+    started_ns = 0
+
+    def measure_gc(phase: str, info: dict[str, int]) -> None:
+        nonlocal started_ns
+        if phase == "start":
+            started_ns = perf_counter_ns()
+        else:
+            pauses[info["generation"]] += perf_counter_ns() - started_ns
+
     with TemporaryDirectory() as tmp:
         data = Path(tmp)
         if matlab:
@@ -104,13 +125,19 @@ def run_worker(
                 rpc_ns = perf_counter_ns() - start
                 return result
 
+            if trace_gc:
+                pauses = [0, 0, 0]
+                gc.callbacks.append(measure_gc)
             with patch.object(ls.server, "send_request", timed_send):
                 print("ready", flush=True)
                 for _request in sys.stdin:
+                    if trace_gc:
+                        pauses[:] = [0, 0, 0]
                     start = perf_counter_ns()
                     if impact:
                         report = provider.resolve_test_impact(seeds, max_depth=4, max_nodes=1024)
                         total_ns = perf_counter_ns() - start
+                        sample = [total_ns, rpc_ns, total_ns - rpc_ns, *pauses]
 
                         # check every seed and every path to a runnable test
                         assert report.outcome == "analyzed" and not report.gaps and not report.limitations, report.gaps
@@ -125,6 +152,7 @@ def run_worker(
                     else:
                         result = nav.resolve_references(target)
                         total_ns = perf_counter_ns() - start
+                        sample = [total_ns, rpc_ns, total_ns - rpc_ns, *pauses]
 
                         # compare owners, order and coverage before returning the entire result for comparison
                         assert result.coverage.status == "complete", result.coverage
@@ -134,9 +162,11 @@ def run_worker(
                         ]
                         assert actual == expected, (len(actual), actual[:3])
                         representation = repr(result)
-                    print(json.dumps([total_ns, rpc_ns, total_ns - rpc_ns]))
+                    print(json.dumps(sample))
                     print(representation, flush=True)
         finally:
+            if measure_gc in gc.callbacks:
+                gc.callbacks.remove(measure_gc)
             ls.stop(shutdown_timeout=12)
 
 
@@ -149,7 +179,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         workload["indirect"] = int(args.indirect)
     workload["vary_columns"] = int(args.vary_columns)
     workload["trusted"] = int(not args.untrusted)
-    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms"])
+    gc_columns = ["gc0_ms", "gc1_ms", "gc2_ms"] if args.trace_gc else []
+    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms", *gc_columns])
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
         make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect, args.vary_columns)
@@ -174,6 +205,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         str(args.local_seeds),
                         "untrusted" if args.untrusted else "trusted",
                         "vary" if args.vary_columns else "fixed",
+                        "gc" if args.trace_gc else "plain",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -209,6 +241,7 @@ def main() -> None:
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
+    parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
     parser.add_argument("--output", type=Path, required=True)
@@ -229,6 +262,7 @@ if __name__ == "__main__":
             int(sys.argv[8]),
             sys.argv[9] == "trusted",
             sys.argv[10] == "vary",
+            sys.argv[11] == "gc",
         )
     else:
         main()

@@ -51,11 +51,14 @@ class MatlabReferencesResponseDecoder:
         *,
         submitted_target: BoundSymbolTarget,
         include_body: bool,
+        reference_runs: bool,
     ) -> AuthoritativeReferencesResult:
         method = self.METHOD
         analysis = MatlabNavigationAnalysis.parse(response, method, self._ls)
         payload = analysis.payload
-        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source, reference_mode=True)
+        files = MatlabNavigationFiles(
+            payload["files"], method, submitted_target.source, reference_format="runs" if reference_runs else "sites"
+        )
         unresolved_candidates = MatlabCandidateDiagnostics.parse(payload["unresolvedCandidates"], method)
 
         # bind the response to the selected source before applying project rules

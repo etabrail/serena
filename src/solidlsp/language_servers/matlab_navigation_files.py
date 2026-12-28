@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, cast, get_args
+from typing import Any, Literal, cast, get_args
 
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls_exceptions import SolidLSPException
@@ -30,9 +30,10 @@ _VALID_SYMBOL_KIND_VALUES = frozenset(int(k) for k in SymbolKind)
 _POSITION_KEYS = frozenset({"line", "character"})
 _RANGE_KEYS = frozenset({"start", "end"})
 _NAVIGATION_GROUP_KEYS = frozenset({"revision", "entities"})
-_REFERENCE_GROUP_KEYS = _NAVIGATION_GROUP_KEYS | {"sites"}
-_RESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerId"})
-_UNRESOLVED_REFERENCE_SITE_KEYS = frozenset({"span", "role", "ownerIssue"})
+_REFERENCE_KEYS = {
+    "sites": (frozenset({"span", "role", "ownerId"}), frozenset({"span", "role", "ownerIssue"})),
+    "runs": (frozenset({"spans", "role", "ownerId"}), frozenset({"spans", "role", "ownerIssue"})),
+}
 
 # Local navigation entities never repeat the URI of their enclosing file revision.
 _COMMON_ENTITY_KEYS = frozenset({"id", "entityKind", "name", "namePath", "containerName", "symbolKind", "range", "selectionRange"})
@@ -69,7 +70,7 @@ def validate_lsp_range(value: object, method: str, context: str, *, exact_keys: 
     return cast(Range, range_dict)
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=8192)
 def _navigation_range(start_line: int, start_character: int, end_line: int, end_character: int) -> NavigationRange:
     """Share immutable UTF-16 coordinates across navigation responses."""
     return NavigationRange(
@@ -143,6 +144,8 @@ class MatlabNavigationFileGroup:
 class MatlabNavigationFiles:
     """Decode and validate the file-grouped local entity table of one navigation response."""
 
+    _COORDINATES_PER_BLOCK = 64 * 4
+
     def __init__(
         self,
         raw_files: object,
@@ -150,14 +153,14 @@ class MatlabNavigationFiles:
         source: SymbolSourceSnapshot | None = None,
         *,
         sources: Collection[SymbolSourceSnapshot] | None = None,
-        reference_mode: bool = False,
+        reference_format: Literal["sites", "runs"] | None = None,
     ) -> None:
         self._method = method
         if not isinstance(raw_files, list):
             raise proto_err(method, "'files' must be a list.")
 
         raw_groups = cast(list[dict[str, Any]], raw_files)
-        expected_group_keys = _REFERENCE_GROUP_KEYS if reference_mode else _NAVIGATION_GROUP_KEYS
+        expected_group_keys = _NAVIGATION_GROUP_KEYS | {reference_format} if reference_format else _NAVIGATION_GROUP_KEYS
         for idx, raw_group in enumerate(raw_files):
             if not isinstance(raw_group, dict):
                 raise proto_err(method, f"files[{idx}] must be an object.")
@@ -166,8 +169,8 @@ class MatlabNavigationFiles:
                 raise proto_err(method, f"files[{idx}] must contain exactly {sorted(expected_group_keys)}.")
             if not isinstance(group["entities"], list):
                 raise proto_err(method, f"files[{idx}].entities must be a list.")
-            if reference_mode and not isinstance(group["sites"], list):
-                raise proto_err(method, f"files[{idx}].sites must be a list.")
+            if reference_format and not isinstance(group[reference_format], list):
+                raise proto_err(method, f"files[{idx}].{reference_format} must be a list.")
 
         self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source, sources=sources)
 
@@ -179,24 +182,19 @@ class MatlabNavigationFiles:
             entities = tuple(
                 self._parse_entity(raw_ent, method, f"files[{idx}].entities[{eidx}]") for eidx, raw_ent in enumerate(raw_group["entities"])
             )
-            if not entities and not reference_mode:
+            sites: tuple[MatlabReferenceSite, ...] = ()
+            if reference_format:
+                sites = tuple(self._parse_reference_sites(raw_group[reference_format], reference_format, method, idx))
+                if not entities and not sites:
+                    raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
+            elif not entities:
                 raise proto_err(method, f"files[{idx}].entities must not be empty.")
-            sites = (
-                tuple(
-                    self._parse_reference_site(raw_site, method, f"files[{idx}].sites[{sidx}]")
-                    for sidx, raw_site in enumerate(raw_group["sites"])
-                )
-                if reference_mode
-                else ()
-            )
-            if reference_mode and not entities and not sites:
-                raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
-            if reference_mode and sites:
+            if sites:
                 seen_ranges: set[tuple[int, int, int, int]] = set()
                 for sidx, site in enumerate(sites):
                     range_key = (site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character)
                     if range_key in seen_ranges:
-                        raise proto_err(method, f"duplicate reference range in files[{idx}].sites[{sidx}].")
+                        raise proto_err(method, f"duplicate reference range in files[{idx}] at site {sidx}.")
                     seen_ranges.add(range_key)
 
             for entity in entities:
@@ -316,32 +314,62 @@ class MatlabNavigationFiles:
             declaration_role=decl_role,
         )
 
+    @classmethod
+    def _parse_reference_sites(
+        cls, records: list[object], reference_format: Literal["sites", "runs"], method: str, file_index: int
+    ) -> Iterator[MatlabReferenceSite]:
+        """Expand each reference record in wire order within its file revision."""
+        resolved, unresolved = _REFERENCE_KEYS[reference_format]
+        for index, raw in enumerate(records):
+            context = f"files[{file_index}].{reference_format}[{index}]"
+            if not isinstance(raw, dict) or (raw.keys() != resolved and raw.keys() != unresolved):
+                raise proto_err(method, f"{context} does not match the expected site keys.")
+            item = cast(dict[str, Any], raw)
+            role = item["role"]
+            if not isinstance(role, str) or role not in _VALID_OCCURRENCE_ROLES:
+                raise proto_err(method, f"{context}.role invalid: {role!r}.")
+
+            # read the local owner ID or the reason for unresolved ownership
+            owner: str | MatlabUnresolvedOwner
+            if "ownerId" in item:
+                owner_id = item["ownerId"]
+                if not isinstance(owner_id, str) or not owner_id:
+                    raise proto_err(method, f"{context}.ownerId must be a non-empty string.")
+                owner = owner_id
+            else:
+                issue = item["ownerIssue"]
+                if not isinstance(issue, str) or issue not in _VALID_OWNER_ISSUES:
+                    raise proto_err(method, f"{context}.ownerIssue invalid: {issue!r}.")
+                owner = MatlabUnresolvedOwner(issue=cast(ReferenceOwnerIssue, issue))
+
+            # read one LSP range or a run of UTF-16 coordinate quadruples
+            if reference_format == "sites":
+                yield MatlabReferenceSite(
+                    range=parse_range(item["span"], method, f"{context}.span"), role=cast(ReferenceRole, role), owner=owner
+                )
+                continue
+            spans = item["spans"]
+            if not isinstance(spans, list) or not spans or len(spans) % 4 or not all(type(n) is int for n in spans):
+                raise proto_err(method, f"{context}.spans must contain integer coordinate quadruples.")
+            size = cls._COORDINATES_PER_BLOCK
+            try:
+                for i in range(0, len(spans), size):
+                    yield from cls._expand_run(tuple(spans[i : i + size]), cast(ReferenceRole, role), owner)
+            except ValueError as exc:
+                raise proto_err(method, f"invalid range in {context}: {exc}") from exc
+
     @staticmethod
-    def _parse_reference_site(raw_site: object, method: str, context: str) -> MatlabReferenceSite:
-        if not isinstance(raw_site, dict):
-            raise proto_err(method, f"{context} does not match the expected site keys.")
-        item = cast(dict[str, Any], raw_site)
-        keys = item.keys()
-        if keys != _RESOLVED_REFERENCE_SITE_KEYS and keys != _UNRESOLVED_REFERENCE_SITE_KEYS:
-            raise proto_err(method, f"{context} does not match the expected site keys.")
-        role = item["role"]
-        if not isinstance(role, str) or role not in _VALID_OCCURRENCE_ROLES:
-            raise proto_err(method, f"{context}.role invalid: {role!r}.")
-
-        parsed_owner: str | MatlabUnresolvedOwner
-        if keys == _RESOLVED_REFERENCE_SITE_KEYS:
-            owner_id = item["ownerId"]
-            if not isinstance(owner_id, str) or not owner_id:
-                raise proto_err(method, f"{context}.ownerId must be a non-empty string.")
-            parsed_owner = owner_id
-        else:
-            issue = item["ownerIssue"]
-            if not isinstance(issue, str) or issue not in _VALID_OWNER_ISSUES:
-                raise proto_err(method, f"{context}.ownerIssue invalid: {issue!r}.")
-            parsed_owner = MatlabUnresolvedOwner(issue=cast(ReferenceOwnerIssue, issue))
-
-        return MatlabReferenceSite(
-            range=parse_range(item["span"], method, f"{context}.span"),
-            role=cast(ReferenceRole, role),
-            owner=parsed_owner,
+    @lru_cache(maxsize=256)
+    def _expand_run(spans: tuple[int, ...], role: ReferenceRole, owner: str | MatlabUnresolvedOwner) -> tuple[MatlabReferenceSite, ...]:
+        """Share immutable sites without retaining source text, file revisions or owner entities."""
+        return tuple(
+            MatlabReferenceSite(
+                range=NavigationRange(
+                    start=NavigationPosition(line=spans[i], character=spans[i + 1]),
+                    end=NavigationPosition(line=spans[i + 2], character=spans[i + 3]),
+                ),
+                role=role,
+                owner=owner,
+            )
+            for i in range(0, len(spans), 4)
         )

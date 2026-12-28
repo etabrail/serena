@@ -1,5 +1,7 @@
 # Repeat MATLAB reference queries
 
+See [the follow-up study](matlab_reference_tail.md) for the p95 regression at 5,120 sites.
+
 With 32 callers and 64 calls per file, the median indexed request fell
 from **51.635 to 32.626 ms**. The updated pair won 31 of 32 rounds.
 Each of the 2,048 occurrences had a distinct start position. All builds

@@ -453,7 +453,7 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
     _, harness, package = _resolve_server_repo_and_harness()
     root = tmp_path / "repo"
     root.mkdir()
-    calls = [f"    a = callee(a + {n});" for n in range(50)]
+    calls = [f"    a = callee(a + {n});" for n in range(130)]
     sources = {
         "callee.m": "function y = callee(x)\n    y = x + 1;\nend\n",
         "caller.m": "function z = caller(a)\n" + "\n".join(calls) + "\n    z = a;\nend\n",
@@ -499,15 +499,20 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         )
         assert result["outcome"] == "analyzed"
         assert result["limitations"] == []
-        assert all(set(site) == {"span", "role", "ownerId"} for group in result["files"] for site in group["sites"])
-        entity_ids = {entity["id"] for group in result["files"] for entity in group["entities"]}
-        assert all(site["ownerId"] in entity_ids for group in result["files"] for site in group["sites"])
+        for group in result["files"]:
+            entity_ids = {entity["id"] for entity in group["entities"]}
+            for run in group["runs"]:
+                assert set(run) == {"spans", "role", "ownerId"}
+                assert run["ownerId"] in entity_ids
+                assert run["role"] == "identifier"
+        (caller_run,) = result["files"][1]["runs"]
+        assert caller_run["spans"] == [coord for line in range(1, len(calls) + 1) for coord in (line, 8, line, 14)]
         assert result["failedFiles"] == []
         assert result["skippedFiles"] == []
         assert result["unresolvedCandidates"] == []
-        assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["sites"])) for f in result["files"]] == [
+        assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["runs"])) for f in result["files"]] == [
             (str(root / "callee.m"), 0),
-            (str(root / "caller.m"), 50),
+            (str(root / "caller.m"), 1),
             (str(root / "run_demo.m"), 2),
         ]
 
@@ -4012,7 +4017,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     # 5. v45 through v55 peers are rejected in both directions; only exact v56 is accepted.
     assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 56
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 56}}
+    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 56}, "matlabReferenceRuns": True}
     for retired_version in (45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55):
         with pytest.raises(SolidLSPException, match="expected exact version 56"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
@@ -4024,6 +4029,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
         index_workspace=True,
     )
     assert session.version == 56
+    assert not session.reference_runs
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:
