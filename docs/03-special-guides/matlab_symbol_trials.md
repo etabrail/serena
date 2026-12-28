@@ -1,5 +1,7 @@
 # Faster MATLAB workspace queries
 
+See [workspace symbol queries after indexing](matlab_symbol_admission.md) for live trials with shared directory listings.
+
 See [MATLAB reference request performance](matlab_reference_performance.md) for searches across callers.
 
 The median time to return all 512 qualified functions fell from

@@ -231,6 +231,39 @@ def _link_directory(alias: Path, root: Path) -> None:
         subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True)
 
 
+def test_workspace_symbols_recheck_sibling_targets_and_preserve_wire_order(tmp_path: Path) -> None:
+    """Apply ignores in a package and recheck its location on the next request."""
+    import pathspec
+
+    ls, server, root = _setup_refs_with_status_server(tmp_path, ignored_paths=["+pkg/calc3.m"])
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    del cast(Any, ls).is_ignored_path
+    package = root / "+pkg"
+    package.mkdir()
+    names = [f"calc{i}" for i in reversed(range(20))]
+    groups = []
+    for name in names:
+        path = package / f"{name}.m"
+        path.write_text(f"function {name}()\nend\n", encoding="utf-8")
+        span = {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 9 + len(name)}}
+        symbol = {"id": name, "kind": 12, "name": name, "namePath": name, "containerName": "pkg", "range": span, "selectionRange": span}
+        groups.append({"revision": _make_closed_source_record(path), "symbols": [symbol]})
+
+    server.send_request.return_value = {**_empty_symbol_query(), "matchedRootIds": names, "files": groups}
+    query = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector())
+    first = ls.request_symbol_query(query)
+    expected = [name for name in names if name != "calc3"]
+    assert list(first.matched_root_ids) == expected
+    assert [file.snapshot.relative_path for file in first.files] == [str(Path("+pkg") / f"{name}.m") for name in expected]
+    assert [item.reason for item in first.coverage.dropped_locations] == ["ignored_path"]
+
+    # redirect the same package to a folder outside the configured workspace
+    external = package.rename(tmp_path / "external")
+    _link_directory(package, external)
+    second = ls.request_symbol_query(query)
+    assert [item.reason for item in second.coverage.dropped_locations] == ["outside_repository"] * len(names)
+
+
 def test_symbol_query_rejects_two_paths_to_one_admitted_file(tmp_path: Path) -> None:
     """A trusted directory link cannot give a file two revisions in the same query."""
     ls, server, root = _setup_refs_with_status_server(tmp_path)

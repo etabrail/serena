@@ -17,7 +17,7 @@ from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
+from solidlsp.ls import CatalogSymbolRecord, ResolvedWorkspacePath, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -57,6 +57,7 @@ class _ResolvedSource:
     path: str
     folder: str
     resolved_path: str
+    entry: os.DirEntry[str] | None = None
 
 
 class MatlabSymbolQuery:
@@ -72,27 +73,23 @@ class MatlabSymbolQuery:
     _CODES = ("matlab_unavailable", "indexing_disabled", "outside_workspace", "not_indexed")
     _LIMITATIONS = ("workspace_discovery", "indexing_failed", "indexing_timeout")
 
-    @staticmethod
-    def _normalize_workspace_folders(folders: Sequence[str]) -> list[str]:
-        normalized: list[str] = []
-        for folder in folders:
-            try:
-                normalized.append(str(pathlib.Path(folder).resolve()))
-            except OSError:
-                normalized.append(os.path.normpath(folder))
-        return normalized
-
     def __init__(self, ls: MatlabLanguageServer, query: SymbolQuery) -> None:
         self._ls = ls
         self._query = query
         self._depth = max(0, int(query.depth))
-        self._all_folders = self._normalize_workspace_folders(
-            list(getattr(ls, "_abs_workspace_folders_all", None) or [ls.repository_root_path])
-        )
-        self._indexed_folders = self._normalize_workspace_folders(
-            list(getattr(ls, "_abs_workspace_folders_indexed", None) or [ls.repository_root_path])
-        )
-        self._additional_folders = self._normalize_workspace_folders(list(getattr(ls, "_abs_workspace_folders_additional", None) or []))
+
+        # share alias resolution across the overlapping folder lists for this request
+        @cache
+        def normalize(folder: str) -> str:
+            try:
+                return str(pathlib.Path(folder).resolve())
+            except OSError:
+                return os.path.normpath(folder)
+
+        self._all_folders = [normalize(f) for f in getattr(ls, "_abs_workspace_folders_all", None) or [ls.repository_root_path]]
+        self._indexed_folders = [normalize(f) for f in getattr(ls, "_abs_workspace_folders_indexed", None) or [ls.repository_root_path]]
+        self._additional_folders = [normalize(f) for f in getattr(ls, "_abs_workspace_folders_additional", None) or []]
+        self._repo_prefix = os.path.join(ls.repository_root_path, "")
         self._trusted = bool(getattr(ls.config, "is_project_trusted", False))
         self._scope, self._scope_path = self._validate_and_resolve_query_scope()
 
@@ -523,6 +520,10 @@ class MatlabSymbolQuery:
 
     def _repo_relative_path(self, abs_path: str) -> tuple[str | None, bool]:
         """Compute repository-relative path accounting for OS-level symlinked repository root ancestors."""
+        # use the lexical suffix of a normalized path under the repository root
+        if abs_path.startswith(self._repo_prefix) and len(abs_path) > len(self._repo_prefix):
+            return abs_path[len(self._repo_prefix) :], False
+
         ls = self._ls
         try:
             rel_path = os.path.relpath(abs_path, ls.repository_root_path)
@@ -572,6 +573,7 @@ class MatlabSymbolQuery:
         """Resolve scoped files in wire order before checking target containment and ignore rules."""
         ls = self._ls
         configured_unc = ls._get_configured_unc_authorities()
+        siblings = table.resolve_siblings(ls, cache(ResolvedWorkspacePath.resolve_folder)) if self._query.scope_kind == "workspace" else {}
 
         def resolve(uri: str) -> _ResolvedSource | DroppedReferenceLocation | None:
             # check the authority before probing the file system
@@ -593,12 +595,15 @@ class MatlabSymbolQuery:
             # exclude links in untrusted projects before resolving the target
             if not self._trusted and ls._has_symlink_or_junction_on_path(folder, path, include_root=True):
                 return DroppedReferenceLocation(uri=uri, path=path, reason="outside_repository")
+            sibling = siblings.get(path)
+            if sibling is not None:
+                return _ResolvedSource(uri, path, folder, sibling.resolved_path, sibling.entry)
             try:
                 return _ResolvedSource(uri, path, folder, os.path.realpath(path))
             except OSError:
                 return DroppedReferenceLocation(uri=uri, path=path, reason="nonexistent_path")
 
-        return table.resolve_paths(resolve, parallel_threshold=32)
+        return table.resolve_paths(resolve, parallel_threshold=32 + len(siblings))
 
     def _admit_sources(self, source_table: MatlabSourceTable) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation]]:
         """Filter sources before projecting the retained symbols and child links."""
@@ -653,7 +658,7 @@ class MatlabSymbolQuery:
                 rel_path = canonical_path
 
             if not outside_repository:
-                if ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True):
+                if ls.is_ignored_path(rel_path, check_path_for_ignored_dirnames=True, dir_entry=source.entry):
                     dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=rel_path, reason="ignored_path"))
                     continue
             else:
