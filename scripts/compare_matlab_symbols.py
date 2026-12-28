@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, TextIO
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
+NESTED_EDITS = ("fresh", "rename", "literal", "fresh-large", "structure")
 DISK_EDITS = ("disk", "disk-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
@@ -61,10 +62,18 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
     ls.request_symbol_query(queries[0])
     print("ready", flush=True)
     for version, _ in enumerate(sys.stdin, start=2):
-        if edits == "fresh":
-            # request a new nested declaration on every edit
+        if edits in NESTED_EDITS:
+            # separate name changes, literal changes and structural edits
             local = f"step{version}"
-            text = nested_source(name, local, version)
+            value = version
+            if edits == "rename":
+                local = f"advanceState{version}" if version % 2 else f"f{version}"
+                value = 1
+            elif edits == "literal":
+                local = "advanceState"
+            text = nested_source(name, local, value, assignments=500 if edits == "fresh-large" else 0)
+            if edits == "structure" and version % 2:
+                text = text.replace("    function z", "    y = abs(y);\n    function z")
             targets[0] = f"{names[0]}/{local}"
             queries[0] = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + targets[0]))
         else:
@@ -85,6 +94,11 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
         for result, target in zip((first, warm), targets, strict=True):
             assert result.coverage.status == "complete" and len(result.matched_root_ids) == 1
             assert [s.qualified_name for f in result.files for s in f.symbols] == [target]
+        if edits in NESTED_EDITS:
+            selection = first.files[0].symbols[0].selection_range
+            start_pos, end_pos = selection["start"], selection["end"]
+            assert start_pos["line"] == end_pos["line"]
+            assert text.splitlines()[start_pos["line"]][start_pos["character"] : end_pos["character"]] == targets[0].split("/")[-1]
         print(json.dumps({"change_to_result": elapsed / 1e6, "warm": warm_elapsed / 1e6}))
         print(repr([first, warm]), flush=True)
 
@@ -311,16 +325,20 @@ def main() -> None:
     parser.add_argument("--layout", choices=("simple", "nested"), default="simple")
     parser.add_argument(
         "--edits",
-        choices=("reparse", "open", "fresh", "visit", *DISK_EDITS),
+        choices=("reparse", "open", *NESTED_EDITS, "visit", *DISK_EDITS),
         default="",
-        help="Reparse, alternate buffers, query a fresh nested function, visit files or change watched files (disk-large adds 500 assignments)",
+        help=(
+            "Reparse, alternate open buffers, visit files, or change watched files on disk. "
+            "Change a nested name and value (fresh), only the name (rename), only the value (literal), "
+            "or alternate statement counts (structure). Both large modes add 500 assignments."
+        ),
     )
     parser.add_argument("--matlab", type=Path, help="Run built servers with a local MATLAB installation instead of the source harness")
     parser.add_argument("--folders", type=int, default=1, help="Number of packages in each live workspace")
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.edits in ("fresh", "visit", *DISK_EDITS) and not args.matlab:
+    if args.edits in (*NESTED_EDITS, "visit", *DISK_EDITS) and not args.matlab:
         parser.error(f"--edits {args.edits} requires --matlab")
     with args.output.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
