@@ -795,6 +795,7 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "indexWorkspace": expected_index_workspace,
             "prewarmGraphics": False,
             "projectNotifications": False,
+            "workspaceIndexSourceBatchSize": 100,
             "telemetry": False,
             "defaultEditor": False,
             "ignoredPaths": ignored_patterns,

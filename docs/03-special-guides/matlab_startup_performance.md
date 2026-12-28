@@ -1,5 +1,7 @@
 # MATLAB startup and the first workspace query
 
+See [the cold index follow-up](matlab_cold_indexing.md) for the repeated parser comparison and the new source batches.
+
 A local MATLAB session starts before the workspace is ready to query.
 The benchmark requests the complete symbol catalog when startup returns.
 The main measure is the time until the client has that catalog.

@@ -1271,6 +1271,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "indexWorkspace": self._is_index_workspace_enabled(),
                     "prewarmGraphics": False,
                     "projectNotifications": False,
+                    "workspaceIndexSourceBatchSize": 100,
                     "telemetry": False,
                     "defaultEditor": False,
                     "ignoredPaths": self._get_ordered_ignored_paths(),
