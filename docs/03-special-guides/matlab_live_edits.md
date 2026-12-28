@@ -12,6 +12,8 @@ Windows session, MATLAB sends an early copy of the same parsed data
 over a named pipe. The original request still returns its result.
 The client and protocol stay the same.
 
+See [file visits and watched changes](matlab_file_visits.md) for the cost of opening and closing files.
+
 ## Is the result current?
 
 The original benchmark alternates two bodies. A cache of recent

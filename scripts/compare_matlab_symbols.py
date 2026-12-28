@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, TextIO
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
+DISK_EDITS = ("disk", "disk-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
 METRICS = ("reindexed", "warm", "all", "client", "catalog")
@@ -63,7 +64,7 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
         if edits == "fresh":
             # request a new nested declaration on every edit
             local = f"step{version}"
-            text = f"function y = {name}(x)\n    y = {local}(x);\n    function z = {local}(v)\n        z = v + {version};\n    end\nend\n"
+            text = nested_source(name, local, version)
             targets[0] = f"{names[0]}/{local}"
             queries[0] = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + targets[0]))
         else:
@@ -86,6 +87,91 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
             assert [s.qualified_name for f in result.files for s in f.symbols] == [target]
         print(json.dumps({"change_to_result": elapsed / 1e6, "warm": warm_elapsed / 1e6}))
         print(repr([first, warm]), flush=True)
+
+
+def nested_source(name: str, local: str, step: int, assignments: int = 0) -> str:
+    """Return a function with a new nested declaration for this step."""
+    lines = "    y = y + x;\n" * assignments
+    return f"function y = {name}(x)\n    y = {local}(x);\n{lines}    function z = {local}(v)\n        z = v + {step};\n    end\nend\n"
+
+
+def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], assignments: int) -> None:
+    """Time a watched file change and a subsequent line ending conversion."""
+    from solidlsp.ls import SymbolQuery
+    from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+    from solidlsp.symbol_source import DiskSourceEvidence
+
+    print("ready", flush=True)
+    for step, line in enumerate(sys.stdin):
+        target = names[int(line) % len(names)]
+        package, part, name = target.split(".")
+        path = root / f"+{package}" / f"+{part}" / f"{name}.m"
+        uri = path.as_uri()
+        local = f"step{step}"
+        text = nested_source(name, local, step, assignments)
+        query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + target), depth=1)
+        samples = {}
+        results = []
+        for label, newline in (("changed", "\n"), ("crlf", "\r\n")):
+            # start with the notification after the new bytes are on disk
+            path.write_text(text, encoding="utf-8", newline=newline)
+            start = perf_counter_ns()
+            ls.notify_watched_files_changed({"changes": [{"uri": uri, "type": FileChangeType.Changed}]})
+            result = ls.request_symbol_query(query)
+            samples[label] = (perf_counter_ns() - start) / 1e6
+
+            # verify both the new declaration and the disk revision
+            assert result.coverage.status == "complete" and len(result.matched_root_ids) == 1
+            assert len(result.files) == 1 and isinstance(result.files[0].snapshot.evidence, DiskSourceEvidence)
+            assert [s.qualified_name for s in result.files[0].symbols] == [target, f"{target}/{local}"]
+            results.append(result)
+        assert results[0].files[0].snapshot.evidence != results[1].files[0].snapshot.evidence
+        print(json.dumps(samples))
+        print(repr(results), flush=True)
+
+
+def run_live_visits(ls: "MatlabLanguageServer", names: list[str]) -> None:
+    """Measure opening and closing indexed files with and without unsaved changes."""
+    from solidlsp.ls import SymbolQuery
+    from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence
+
+    print("ready", flush=True)
+    for step, line in enumerate(sys.stdin):
+        samples = {}
+        results = []
+        for offset, (start_key, end_key) in enumerate((("open", "close"), ("edit", "discard"))):
+            target = names[(2 * int(line) + offset) % len(names)]
+            package, part, name = target.split(".")
+            path = f"+{package}/+{part}/{name}.m"
+            query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + target), depth=1)
+            local = f"step{step}"
+            text = nested_source(name, local, step)
+
+            # include the buffer operations and the first query at each boundary
+            start = perf_counter_ns()
+            with ls.open_file(path) as buffer:
+                if offset:
+                    ls.set_file_buffer_contents(path, text)
+                opened = ls.request_symbol_query(query)
+                split = perf_counter_ns()
+            closed = ls.request_symbol_query(query)
+            stop = perf_counter_ns()
+            samples[start_key] = (split - start) / 1e6
+            samples[end_key] = (stop - split) / 1e6
+
+            # check the open version and the declarations restored from disk
+            for result in (opened, closed):
+                assert result.coverage.status == "complete" and len(result.matched_root_ids) == 1
+                assert len(result.files) == 1
+            evidence = opened.files[0].snapshot.evidence
+            assert isinstance(evidence, OpenSourceEvidence) and evidence.open_version == buffer.version
+            assert isinstance(closed.files[0].snapshot.evidence, DiskSourceEvidence)
+            expected = [target, f"{target}/{local}"] if offset else [target]
+            assert [s.qualified_name for s in opened.files[0].symbols] == expected
+            assert [s.qualified_name for s in closed.files[0].symbols] == [target]
+            results.extend((opened, closed))
+        print(json.dumps(samples))
+        print(repr(results), flush=True)
 
 
 def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders: int, edits: str) -> None:
@@ -114,6 +200,12 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             ls.start()
             first = ls.request_symbol_query(catalog)
             assert first.coverage.status == "complete" and len(first.files) == count
+            if edits in DISK_EDITS:
+                run_disk_changes(ls, root, names, assignments=500 if edits == "disk-large" else 0)
+                return
+            if edits == "visit":
+                run_live_visits(ls, names)
+                return
             if edits:
                 run_live_edits(ls, root, names, edits)
                 return
@@ -152,6 +244,10 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
 def measurement_columns(matlab: Path | None, edits: str) -> tuple[str, ...]:
     """Select timings for the live or pre-indexed workload."""
     if matlab:
+        if edits in DISK_EDITS:
+            return ("changed", "crlf")
+        if edits == "visit":
+            return ("open", "close", "edit", "discard")
         return ("change_to_result", "warm") if edits else LIVE_METRICS
     return EDIT_METRICS if edits else METRICS
 
@@ -215,17 +311,17 @@ def main() -> None:
     parser.add_argument("--layout", choices=("simple", "nested"), default="simple")
     parser.add_argument(
         "--edits",
-        choices=("reparse", "open", "fresh"),
+        choices=("reparse", "open", "fresh", "visit", *DISK_EDITS),
         default="",
-        help="Recommit the same text, alternate open buffers or query a new nested function on each live MATLAB edit",
+        help="Reparse, alternate buffers, query a fresh nested function, visit files or change watched files (disk-large adds 500 assignments)",
     )
     parser.add_argument("--matlab", type=Path, help="Run built servers with a local MATLAB installation instead of the source harness")
     parser.add_argument("--folders", type=int, default=1, help="Number of packages in each live workspace")
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.edits == "fresh" and not args.matlab:
-        parser.error("--edits fresh requires --matlab to parse each new declaration")
+    if args.edits in ("fresh", "visit", *DISK_EDITS) and not args.matlab:
+        parser.error(f"--edits {args.edits} requires --matlab")
     with args.output.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(["files", "layout", "round", "position", "variant", *measurement_columns(args.matlab, args.edits)])
