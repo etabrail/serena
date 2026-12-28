@@ -1,5 +1,7 @@
 # MATLAB workspace admission and repeat queries
 
+See [repeat reference queries](matlab_reference_ranges.md) for trials with many calls per file.
+
 A repeat test-impact request on 1,585 indexed files took
 **48.469 ms** in the median, down from **63.546 ms** with live
 MATLAB R2026b. The median fell **23.7%**. Both builds returned the same

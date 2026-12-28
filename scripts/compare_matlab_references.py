@@ -16,12 +16,15 @@ from typing import Any, TextIO
 from unittest.mock import patch
 
 
-def make_project(root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int, indirect: bool) -> None:
+def make_project(
+    root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int, indirect: bool, vary_columns: bool
+) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
-        body = "    y = callee(x);\n" * sites if 0 < i <= callers else "    y = x + 1;\n"
+        indent = " " * (i + 3 if vary_columns else 4)
+        body = f"{indent}y = callee(x);\n" * sites if 0 < i <= callers else "    y = x + 1;\n"
         source = f"function y = {name}(x)\n{body}end\n"
         if impact and i == 0:
             source += "".join(f"function y = helper{j}(x)\n    y = x;\nend\n" for j in range(local_seeds))
@@ -31,7 +34,9 @@ def make_project(root: Path, files: int, callers: int, sites: int, impact: bool,
             (root / f"test_{name}.m").write_bytes(f"y = {call};\nassert(y == 2);\n".encode())
 
 
-def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int, trusted: bool) -> None:
+def run_worker(
+    root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int, trusted: bool, vary_columns: bool
+) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -86,7 +91,9 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, 
                 nav = ls.get_authoritative_navigation()
                 source, _ = nav.capture_source_view("callee.m")
                 target = BoundNameTarget(source=source, selector=nav.parse_named_selector("callee"))
-                expected = [(f"caller{i:04}", line) for i in range(1, callers + 1) for line in range(1, sites + 1)]
+                expected = [
+                    (f"caller{i:04}", line, i + 7 if vary_columns else 8) for i in range(1, callers + 1) for line in range(1, sites + 1)
+                ]
             send = ls.server.send_request
             rpc_ns = 0
 
@@ -122,7 +129,9 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, 
                         # compare owners, order and coverage before returning the entire result for comparison
                         assert result.coverage.status == "complete", result.coverage
                         assert result.target and result.target.name == "callee"
-                        actual = [(o.owner.name if o.owner else None, o.range.start.line) for o in result.occurrences]
+                        actual = [
+                            (o.owner.name if o.owner else None, o.range.start.line, o.range.start.character) for o in result.occurrences
+                        ]
                         assert actual == expected, (len(actual), actual[:3])
                         representation = repr(result)
                     print(json.dumps([total_ns, rpc_ns, total_ns - rpc_ns]))
@@ -138,11 +147,12 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     if args.impact:
         workload["local_seeds"] = args.local_seeds
         workload["indirect"] = int(args.indirect)
+    workload["vary_columns"] = int(args.vary_columns)
     workload["trusted"] = int(not args.untrusted)
     writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms"])
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
-        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect)
+        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect, args.vary_columns)
         groups = [[pair] for pair in args.pair] if args.matlab else [args.pair]
         reference = None
         for session, group in enumerate(groups, start=1):
@@ -163,6 +173,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "impact" if args.impact else "references",
                         str(args.local_seeds),
                         "untrusted" if args.untrusted else "trusted",
+                        "vary" if args.vary_columns else "fixed",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -193,6 +204,7 @@ def main() -> None:
     parser.add_argument("--files", type=int, default=256, help="Number of functions besides the target, excluding tests and local seeds")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
+    parser.add_argument("--vary-columns", action="store_true", help="Indent each caller differently to give every call a unique range")
     parser.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
@@ -216,6 +228,7 @@ if __name__ == "__main__":
             sys.argv[7] == "impact",
             int(sys.argv[8]),
             sys.argv[9] == "trusted",
+            sys.argv[10] == "vary",
         )
     else:
         main()

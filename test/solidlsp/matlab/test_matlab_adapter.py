@@ -1916,8 +1916,11 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
     )
 
     # reuse the response ID after an edit to the selected function
-    for step in (1, 2):
-        body = f"function foo(n)\nif n > 0\nfoo(n - {step});\nend\nend"
+    for step, column in ((1, 0), (2, 0), (3, 4)):
+        body = f"function foo(n)\nif n > 0\n{' ' * column}foo(n - {step});\nend\nend"
+        site = _reference_site("e0", 2)
+        site["span"]["start"]["character"] = column
+        site["span"]["end"]["character"] = column + 3
         path.write_text(body, encoding="utf-8")
         target = nav.bind_name_target("foo.m", "/foo")
         server.send_request.return_value = {
@@ -1925,7 +1928,7 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "files": [{"revision": _v6_closed_source(path), "entities": [entity], "sites": [_reference_site("e0", 2)]}],
+            "files": [{"revision": _v6_closed_source(path), "entities": [entity], "sites": [site]}],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -1934,6 +1937,7 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
         result = nav.resolve_references(target, include_body=True)
         (call,) = result.occurrences
         assert result.target is not None and call.owner is not None
+        assert (call.range.start.character, call.range.end.character) == (column, column + 3)
         assert call.owner.source_snapshot == result.target.source_snapshot == target.source
         assert call.owner.body is not None and call.owner.body.get_text() == body
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, cast, get_args
 
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
@@ -68,9 +69,19 @@ def validate_lsp_range(value: object, method: str, context: str, *, exact_keys: 
     return cast(Range, range_dict)
 
 
+@lru_cache(maxsize=4096)
+def _navigation_range(start_line: int, start_character: int, end_line: int, end_character: int) -> NavigationRange:
+    """Share immutable UTF-16 coordinates across navigation responses."""
+    return NavigationRange(
+        start=NavigationPosition(line=start_line, character=start_character),
+        end=NavigationPosition(line=end_line, character=end_character),
+    )
+
+
 def parse_range(raw: object, method: str, ctx: str) -> NavigationRange:
     valid = validate_lsp_range(raw, method, ctx, exact_keys=True)
-    return NavigationRange(start=NavigationPosition(**valid["start"]), end=NavigationPosition(**valid["end"]))
+    start, end = valid["start"], valid["end"]
+    return _navigation_range(start["line"], start["character"], end["line"], end["character"])
 
 
 def parse_string_list(value: object, method: str, field_name: str) -> list[str]:
@@ -111,7 +122,7 @@ class MatlabUnresolvedOwner:
     issue: ReferenceOwnerIssue
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True, slots=True)
 class MatlabReferenceSite:
     """One reference within a file group, with an owner entity ID or an unresolved owner."""
 

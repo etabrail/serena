@@ -225,7 +225,7 @@ def _require_non_blank_str(value: str, field_name: str) -> None:
         raise ValueError(f"{field_name} must be a non-blank string.")
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class NavigationPosition:
     """
     Immutable 0-based UTF-16 LSP position within a verified analysis view.
@@ -245,7 +245,7 @@ class NavigationPosition:
         return {"line": self.line, "character": self.character}
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class NavigationRange:
     """
     Immutable 0-based UTF-16 LSP range within a verified analysis view.
@@ -572,7 +572,7 @@ _VALID_REFERENCE_OWNER_ISSUES = frozenset(
 )
 
 
-@dataclasses.dataclass(frozen=True, kw_only=True)
+@dataclasses.dataclass(frozen=True, kw_only=True, slots=True)
 class AuthoritativeReferenceOccurrence:
     """
     Immutable verified reference occurrence paired with its physical owner (or explicit unresolved issue/reason).
