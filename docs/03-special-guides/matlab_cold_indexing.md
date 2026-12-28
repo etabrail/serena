@@ -1,5 +1,7 @@
 # Cold MATLAB workspace indexing
 
+See the [large workspace follow-up](matlab_large_startup.md) for 1,024 to 2,048 files.
+
 The initial index of 200 small functions took **34.2% less time**.
 Serena requests up to 100 source texts per MATLAB call. The language
 server prepares the source, retains it for the index and sends only

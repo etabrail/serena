@@ -247,7 +247,7 @@ def temporary_project() -> Iterator[Path]:
         yield parent / "project"
     finally:
         # MATLAB can hold the working directory open briefly on Windows after shutdown
-        deadline = monotonic() + 10
+        deadline = monotonic() + 30
         while True:
             try:
                 shutil.rmtree(parent)

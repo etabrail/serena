@@ -4,14 +4,19 @@ import argparse
 import csv
 import json
 import logging
+import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.compare_matlab_references import temporary_project
 
 
 class StartupTrace(logging.Handler):
@@ -38,6 +43,8 @@ class StartupTrace(logging.Handler):
             self.times.update(
                 parsed=counts["parsed"], batches=counts["batches"], matlab_ms=counts["matlabMs"], lookup_ms=counts["lookupMs"]
             )
+            if "grouped" in counts:
+                self.times["grouped"] = counts["grouped"]
             if "handlerMs" in counts:
                 self.times.update(
                     source_ms=counts["sourceMs"],
@@ -51,7 +58,7 @@ class StartupTrace(logging.Handler):
             self.times.update(index_ms=counts["elapsedMs"], indexed=counts["indexed"])
 
 
-def measure(server: Path, matlab: Path, project: Path, data: Path, expected: set[str]) -> dict[str, int]:
+def measure(server: Path, matlab: Path, project: Path, data: Path, expected: dict[str, list[str]]) -> dict[str, int]:
     settings = SolidLSPSettings(
         solidlsp_dir=str(data / "ls"),
         project_data_path=str(data / "data"),
@@ -67,12 +74,8 @@ def measure(server: Path, matlab: Path, project: Path, data: Path, expected: set
             trace.times["ready_ms"] = trace.elapsed_ms()
             result = ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
             trace.times["first_ms"] = trace.elapsed_ms()
-            catalog = {file.snapshot.relative_path: [symbol.name for symbol in file.symbols] for file in result.files}
-            if (
-                result.coverage.status != "complete"
-                or len(result.files) != len(expected)
-                or catalog != {f"{name}.m": [name] for name in expected}
-            ):
+            catalog = {Path(file.snapshot.relative_path).as_posix(): [symbol.name for symbol in file.symbols] for file in result.files}
+            if result.coverage.status != "complete" or len(result.files) != len(expected) or catalog != expected:
                 raise AssertionError(f"Unexpected catalog with {result.coverage.status} coverage and {len(result.files)} files")
             return trace.times
         finally:
@@ -87,8 +90,9 @@ def main() -> None:
     parser.add_argument("--matlab", type=Path, required=True, help="MATLAB installation root")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--files", type=int, default=200)
+    parser.add_argument("--folders", type=int, default=1, help="Distribute the functions across this many folders")
     parser.add_argument("--cold-only", action="store_true", help="Start every session with an empty parse cache")
-    parser.add_argument("--workload", choices=("simple", "branches"), default="simple")
+    parser.add_argument("--workload", choices=("simple", "branches", "mixed"), default="simple")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     logging.getLogger(MatlabLanguageServer.__module__).setLevel(logging.INFO)
@@ -114,36 +118,58 @@ def main() -> None:
         "first_batch_ms",
         "first_handler_ms",
         "decode_ms",
+        "grouped",
+        "folders",
+        "position",
     ]
-    with TemporaryDirectory() as tmp, args.output.open("w", newline="", encoding="utf-8") as output:
+    with temporary_project() as project, args.output.open("w", newline="", encoding="utf-8") as output:
         writer = csv.DictWriter(output, fields, lineterminator="\n")
         writer.writeheader()
-        project = Path(tmp) / "project"
         project.mkdir()
-        expected = {f"calc{i}" for i in range(args.files)}
+        folders = [project]
+        if args.folders > 1:
+            folders = [project / f"part{i}" for i in range(args.folders)]
+            for folder in folders:
+                folder.mkdir()
+        expected = {}
         for i in range(args.files):
             body = "    v = x .* x;\n"
             encoding, newline = "utf-8", "\r\n"
-            if args.workload == "branches":
+            if args.workload == "branches" or (args.workload == "mixed" and i % 4 == 1):
                 body += "    % Temperature in \u00b0C \U0001f321\n"
                 for step in range(6):
                     body += f"    if sum(v) > {step}\n        v = v + {step};\n    else\n        v = abs(v);\n    end\n"
                 encoding = ("utf-8", "utf-8-sig")[i % 2]
                 newline = ("\r\n", "\n", "\r")[i % 3]
-            (project / f"calc{i}.m").write_text(
-                f"function y = calc{i}(x)\n{body}    y = sum(v) + {i};\nend\n", encoding=encoding, newline=newline
-            )
+
+            # keep one quarter of the mixed files on the individual parser
+            header = "% Utility function\n" if args.workload == "mixed" and i % 4 == 2 else ""
+            path = folders[i % len(folders)] / f"calc{i}.m"
+            path.write_text(f"{header}function y = calc{i}(x)\n{body}    y = sum(v) + {i};\nend\n", encoding=encoding, newline=newline)
+            expected[path.relative_to(project).as_posix()] = [path.stem]
+
         servers = list(enumerate(args.servers, start=1))
         for iteration in range(1, args.rounds + 1):
-            for number, server in servers:
-                data = Path(tmp) / f"round{iteration}-server{number}"
+            for position, (number, server) in enumerate(servers, 1):
+                data = project.parent / f"round{iteration}-server{number}"
                 for cache in ("empty",) if args.cold_only else ("empty", "saved"):
                     timings = measure(server.resolve(), args.matlab.resolve(), project, data, expected)
                     if len(expected) != timings["indexed"] or (
                         "parsed" in timings and timings["parsed"] != (len(expected) if cache == "empty" else 0)
                     ):
                         raise AssertionError(f"Unexpected {cache} cache coverage {timings}")
-                    writer.writerow(dict(round=iteration, server=number, cache=cache, files=args.files, workload=args.workload, **timings))
+                    writer.writerow(
+                        dict(
+                            round=iteration,
+                            server=number,
+                            cache=cache,
+                            files=args.files,
+                            workload=args.workload,
+                            folders=args.folders,
+                            position=position,
+                            **timings,
+                        )
+                    )
                     output.flush()
                     print(iteration, number, cache, timings, flush=True)
             servers.reverse()
