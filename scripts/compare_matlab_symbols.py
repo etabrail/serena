@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
 NESTED_EDITS = ("fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
 DISK_EDITS = ("disk", "disk-large")
+VISIT_EDITS = ("visit", "visit-body", "visit-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
 METRICS = ("reindexed", "warm", "all", "client", "catalog")
@@ -169,7 +170,13 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], a
         print(repr(results), flush=True)
 
 
-def run_live_visits(ls: "MatlabLanguageServer", names: list[str]) -> None:
+def disk_function(name: str, edits: str, value: int = 1) -> str:
+    """Build the indexed function for a visit or a change to its literal."""
+    lines = "    y = y + x;\n" * (500 if edits == "visit-large" else 0)
+    return f"function y = {name}(x)\n    y = x + {value};\n{lines}end\n"
+
+
+def run_live_visits(ls: "MatlabLanguageServer", names: list[str], edits: str) -> None:
     """Measure opening and closing indexed files with and without unsaved changes."""
     from solidlsp.ls import SymbolQuery
     from solidlsp.symbol_source import DiskSourceEvidence, OpenSourceEvidence
@@ -184,7 +191,10 @@ def run_live_visits(ls: "MatlabLanguageServer", names: list[str]) -> None:
             path = f"+{package}/+{part}/{name}.m"
             query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + target), depth=1)
             local = f"step{step}"
-            text = nested_source(name, local, step)
+            if edits == "visit-body":
+                text = disk_function(name, edits, step + 2)
+            else:
+                text = nested_source(name, local, step, assignments=500 if edits == "visit-large" else 0)
 
             # include the buffer operations and the first query at each boundary
             start = perf_counter_ns()
@@ -205,7 +215,7 @@ def run_live_visits(ls: "MatlabLanguageServer", names: list[str]) -> None:
             evidence = opened.files[0].snapshot.evidence
             assert isinstance(evidence, OpenSourceEvidence) and evidence.open_version == buffer.version
             assert isinstance(closed.files[0].snapshot.evidence, DiskSourceEvidence)
-            expected = [target, f"{target}/{local}"] if offset else [target]
+            expected = [target, f"{target}/{local}"] if offset and edits != "visit-body" else [target]
             assert [s.qualified_name for s in opened.files[0].symbols] == expected
             assert [s.qualified_name for s in closed.files[0].symbols] == [target]
             results.extend((opened, closed))
@@ -242,8 +252,8 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             if edits in DISK_EDITS:
                 run_disk_changes(ls, root, names, assignments=500 if edits == "disk-large" else 0)
                 return
-            if edits == "visit":
-                run_live_visits(ls, names)
+            if edits in VISIT_EDITS:
+                run_live_visits(ls, names, edits)
                 return
             if edits:
                 run_live_edits(ls, root, names, edits)
@@ -285,7 +295,7 @@ def measurement_columns(matlab: Path | None, edits: str) -> tuple[str, ...]:
     if matlab:
         if edits in DISK_EDITS:
             return ("changed", "crlf")
-        if edits == "visit":
+        if edits in VISIT_EDITS:
             return ("open", "close", "edit", "discard")
         return ("change_to_result", "warm") if edits else LIVE_METRICS
     return EDIT_METRICS if edits else METRICS
@@ -313,7 +323,7 @@ def compare(
                 package, part, name = qualified.split(".")
                 folder = root / f"+{package}" / f"+{part}"
                 folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"{name}.m").write_text(f"function y = {name}(x)\n    y = x + 1;\nend\n", encoding="utf-8")
+                (folder / f"{name}.m").write_text(disk_function(name, edits), encoding="utf-8")
         workers = []
         for label, client, server in pairs:
             # load each checkout in a separate interpreter using the same dependencies
@@ -350,7 +360,7 @@ def main() -> None:
     parser.add_argument("--layout", choices=("simple", "nested"), default="simple")
     parser.add_argument(
         "--edits",
-        choices=("reparse", "open", *NESTED_EDITS, "visit", *DISK_EDITS),
+        choices=("reparse", "open", *NESTED_EDITS, *VISIT_EDITS, *DISK_EDITS),
         default="",
         help=(
             "Reparse, alternate open buffers, visit files, or change watched files on disk. "
@@ -358,7 +368,8 @@ def main() -> None:
             "or alternate statement counts (structure). Undo holds name and value constant. "
             "Grow and shrink add or remove one assignment per round. Nested-body grows the inner function. "
             "Block and loop toggle control flow. New-block adds a fresh conditional each round. "
-            "Large modes add 500 assignments."
+            "Visit adds a nested function before discard. Visit-body changes only a literal. "
+            "Visit-large includes 500 assignments on disk and in the open buffer. Other large modes add 500 assignments."
         ),
     )
     parser.add_argument("--matlab", type=Path, help="Run built servers with a local MATLAB installation instead of the source harness")
@@ -366,7 +377,7 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.edits in (*NESTED_EDITS, "visit", *DISK_EDITS) and not args.matlab:
+    if args.edits in (*NESTED_EDITS, *VISIT_EDITS, *DISK_EDITS) and not args.matlab:
         parser.error(f"--edits {args.edits} requires --matlab")
     with args.output.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
