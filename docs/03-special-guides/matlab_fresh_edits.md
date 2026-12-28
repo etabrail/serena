@@ -7,6 +7,8 @@ The baseline took 27.173 ms. The updated server finished first in all
 an edit. It excludes the initial open and the first addition of the
 nested function.
 
+See [structural edits in an open buffer](matlab_structural_edits.md) for insertions and removals.
+
 The [previous study](matlab_file_visits.md) found little change when
 the file stayed open. The [server experiments](https://github.com/etabrail/MATLAB-language-server/blob/893bc053d096f04fdbaa562e6c2de803f44604b1/docs/fresh-edits.md)
 tested smaller replies, fixed token widths, column adjustments and
