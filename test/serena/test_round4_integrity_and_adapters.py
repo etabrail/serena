@@ -258,7 +258,8 @@ def test_save_edited_file_forces_sibling_resync_and_exception_discards_noop_dirt
     primary_ls.reload_file_buffer_from_disk.assert_called_once_with("demo.py")
 
 
-def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_and_external(tmp_path: Path) -> None:
+@pytest.mark.parametrize("trusted", [True, False])
+def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_and_external(tmp_path: Path, trusted: bool) -> None:
     repo = tmp_path / "repo"
     ext = tmp_path / "repo-other"
     (repo / "generated").mkdir(parents=True)
@@ -277,7 +278,7 @@ def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_an
                 ls_id=LanguageServerId.PYTHON,
                 ignored_paths=["/generated/**"],
                 additional_workspace_folders=[str(ext)],
-                is_project_trusted=True,
+                is_project_trusted=trusted,
             )
 
         def _create_base_initialize_params(self) -> dict:
@@ -322,6 +323,12 @@ def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_an
     # preserve the external workspace root for a sibling with the same name prefix
     other = ext / "src" / "ok.py"
     assert ls._normalize_workspace_abs_path(str(other), require_exists=True) == (str(other), os.path.relpath(other, repo), None)
+
+    # reject a sibling after it leaves the workspace, including a path through the repository
+    ls._abs_workspace_folders_all.remove(str(ext.resolve()))
+    assert ls._normalize_workspace_abs_path(str(other), require_exists=True) == (None, None, "outside_repository")
+    through_repo = repo / ".." / ext.name / "src" / "ok.py"
+    assert ls._normalize_workspace_abs_path(str(through_repo), require_exists=True) == (None, None, "outside_repository")
 
 
 def test_tcp_reader_from_previous_session_cannot_close_restarted_socket() -> None:

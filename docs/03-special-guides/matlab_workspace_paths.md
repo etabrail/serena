@@ -1,5 +1,7 @@
 # MATLAB workspace scans and path projection
 
+See [workspace admission and repeat queries](matlab_workspace_admission.md) for the next set of trials.
+
 A test-impact request on an indexed workspace of 1,089 files took
 **62.576 ms** in the median, down from **86.813 ms**. The new pair
 won all 32 rounds. The [server trials](https://github.com/etabrail/MATLAB-language-server/blob/main/docs/impact-workspace.md)

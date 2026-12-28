@@ -194,7 +194,7 @@ class ResolvedWorkspacePath:
     @staticmethod
     def resolve_folder(folder: str) -> str:
         """Resolve a configured root for containment checks."""
-        return str(Path(folder).resolve())
+        return os.path.realpath(folder)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -3604,6 +3604,8 @@ class SolidLanguageServer(ABC):
         try:
             norm_path = os.path.normcase(os.path.normpath(abs_path.replace("\\", os.sep).replace("/", os.sep)))
             norm_folder = os.path.normcase(os.path.normpath(folder_abs.replace("\\", os.sep).replace("/", os.sep)))
+            if norm_path.startswith(norm_folder + os.sep):
+                return True
             return os.path.commonpath([norm_path, norm_folder]) == norm_folder
         except ValueError:
             return False
@@ -3626,18 +3628,24 @@ class SolidLanguageServer(ABC):
 
     def _has_symlink_or_junction_on_path(self, root_abs: str, target_abs: str, *, include_root: bool) -> bool:
         """Reject paths outside the root and check the selected components for links."""
-        try:
-            relative = os.path.relpath(target_abs, root_abs)
-        except ValueError:
-            return True
-        if PathUtils.has_parent_segment(relative):
+        # extract the suffix of an exact root or resolve alternate spellings
+        prefix = os.path.join(root_abs, "")
+        if target_abs.startswith(prefix):
+            relative = target_abs[len(prefix) :]
+        else:
+            try:
+                relative = os.path.relpath(target_abs, root_abs)
+            except ValueError:
+                return True
+        parts = PurePath(relative).parts
+        if os.pardir in parts:
             return True
 
         # inspect each component without following links
         current = root_abs
         if include_root and self._is_symlink_or_junction(current):
             return True
-        for part in PurePath(relative).parts:
+        for part in parts:
             current = os.path.join(current, part)
             if self._is_symlink_or_junction(current):
                 return True
@@ -3757,7 +3765,7 @@ class SolidLanguageServer(ABC):
             if self._has_symlink_or_junction_on_path(matched_folder, matched_abs, include_root=False):
                 return "outside_repository"
             try:
-                resolved_abs = str(Path(matched_abs).resolve())
+                resolved_abs = os.path.realpath(matched_abs)
                 resolved_folder = resolve_folder(matched_folder)
                 if not self._is_path_within_folder(resolved_abs, resolved_folder):
                     return "outside_repository"
@@ -3766,7 +3774,7 @@ class SolidLanguageServer(ABC):
         else:
             # Even in trusted projects, enforce workspace containment on the resolved target
             try:
-                resolved_abs = str(Path(matched_abs).resolve())
+                resolved_abs = os.path.realpath(matched_abs)
             except OSError:
                 return "nonexistent_path" if require_exists else "outside_repository"
             folders = self._get_configured_workspace_folders()
