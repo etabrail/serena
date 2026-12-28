@@ -17,7 +17,15 @@ from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
-from solidlsp.ls import CatalogSymbolRecord, ResolvedWorkspacePath, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
+from solidlsp.ls import (
+    CatalogSymbolRecord,
+    ResolvedWorkspacePath,
+    SymbolQuery,
+    SymbolQueryAllSelector,
+    SymbolQueryCoverage,
+    SymbolQueryFile,
+    SymbolQueryResult,
+)
 from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
@@ -573,7 +581,16 @@ class MatlabSymbolQuery:
         """Resolve scoped files in wire order before checking target containment and ignore rules."""
         ls = self._ls
         configured_unc = ls._get_configured_unc_authorities()
-        siblings = table.resolve_siblings(ls, cache(ResolvedWorkspacePath.resolve_folder)) if self._query.scope_kind == "workspace" else {}
+        siblings = {}
+        if self._query.scope_kind == "workspace":
+            query = self._query
+            full_catalog = (
+                isinstance(query.selector, SymbolQueryAllSelector)
+                and not query.selector.top_level_only
+                and query.include_kinds is None
+                and query.exclude_kinds is None
+            )
+            siblings = table.resolve_siblings(ls, cache(ResolvedWorkspacePath.resolve_folder), full_catalog=full_catalog)
 
         def resolve(uri: str) -> _ResolvedSource | DroppedReferenceLocation | None:
             # check the authority before probing the file system

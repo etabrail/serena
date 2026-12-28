@@ -125,10 +125,11 @@ class MatlabSourceTable:
         return self._records.keys()
 
     def resolve_siblings(
-        self, language_server: MatlabLanguageServer, resolve_folder: Callable[[str], str]
+        self, language_server: MatlabLanguageServer, resolve_folder: Callable[[str], str], *, full_catalog: bool = False
     ) -> dict[str, ResolvedWorkspacePath]:
         """Resolve ordinary sibling files from one Windows directory listing per response."""
-        min_siblings = 16
+        # a full catalog usually requests most files in each package
+        min_siblings = 4 if full_catalog else 16
         if os.name != "nt" or len(self.uris) < min_siblings or not language_server.config.is_project_trusted:
             return {}
 

@@ -17,9 +17,10 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
-NESTED_EDITS = ("format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
+REPLACEMENTS = ("replace", "replace-large", "replace-span", "replace-local")
+NESTED_EDITS = (*REPLACEMENTS, "format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
 DISK_LAYOUT_EDITS = ("disk-indent", "disk-format", "disk-format-large")
-DISK_EDITS = ("disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
+DISK_EDITS = ("disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
 VISIT_EDITS = ("visit", "visit-body", "visit-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
@@ -71,6 +72,19 @@ def structural_source(name: str, local: str, value: int, version: int, edits: st
     return source.replace("    function z", body + "    function z")
 
 
+def replacement_source(name: str, edits: str, revision: int) -> str:
+    """Replace assignments between a stable call and its nested declaration."""
+    statements = (f"y = y + {revision};", "y = abs(x);", "y = y - x;", "y = sin(y);")
+    body = statements[revision % len(statements)]
+    if edits == "replace-span" and revision % 2 == 0:
+        body += "\n    y = abs(y);\n    y = y + x;"
+    if edits == "replace-local" and revision % 2 == 0:
+        body = f"offset = x + {revision};\n    y = y - offset;"
+
+    source = nested_source(name, "advanceState", 1, assignments=500 if edits == "replace-large" else 0)
+    return source.replace("    function z", f"    {body}\n    function z")
+
+
 def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edits: str) -> None:
     """Time an editor change through the first result with the submitted document version."""
     from solidlsp.ls import SymbolQuery
@@ -97,7 +111,10 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
                 local = "advanceState"
             elif edits == "undo":
                 local, value = "advanceState", 1
-            if edits == "format":
+            if edits in REPLACEMENTS:
+                local = "advanceState"
+                text = replacement_source(name, edits, version - 1)
+            elif edits == "format":
                 local = "advanceState"
                 text = formatted_source(name, edits, version - 2)
             elif edits in STRUCTURAL_EDITS:
@@ -163,7 +180,10 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
         path = root / f"+{package}" / f"+{part}" / f"{name}.m"
         uri = path.as_uri()
         local = f"step{step}"
-        if edits in DISK_LAYOUT_EDITS:
+        if edits == "disk-replace":
+            local = "advanceState"
+            text = replacement_source(name, edits, 1 + step // len(names))
+        elif edits in DISK_LAYOUT_EDITS:
             local = "advanceState"
             text = formatted_source(name, edits, step // len(names))
         else:
@@ -195,6 +215,8 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
 
 def disk_function(name: str, edits: str, value: int = 1) -> str:
     """Build the indexed function for a visit or a change to its literal."""
+    if edits in REPLACEMENTS or edits == "disk-replace":
+        return replacement_source(name, edits, 0)
     if edits == "disk-rename" or edits in DISK_LAYOUT_EDITS:
         return formatted_source(name, edits, 1)
     lines = "    y = y + x;\n" * (500 if edits == "visit-large" else 0)
@@ -393,6 +415,8 @@ def main() -> None:
             "or alternate statement counts (structure). Undo holds name and value constant. "
             "Grow and shrink add or remove one assignment per round. Nested-body grows the inner function. "
             "Block and loop toggle control flow. New-block adds a fresh conditional each round. "
+            "Replace and disk-replace cycle arithmetic and calls. Replace-span alternates one and three assignments. "
+            "Replace-local adds and removes a local variable. "
             "Disk-rename starts with an indexed nested function. Disk-indent changes only indentation. "
             "Format also changes blank lines and comments in an open file. Disk-format does the same on disk. "
             "Visit adds a nested function before discard. Visit-body changes only a literal. "

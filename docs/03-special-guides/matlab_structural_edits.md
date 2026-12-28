@@ -7,6 +7,8 @@ and changed a number. The timer runs from the editor change through the
 first exact workspace symbol result. It excludes opening the file,
 starting MATLAB and indexing the workspace.
 
+See [replacing assignments](matlab_assignment_edits.md) for changes to existing expressions.
+
 The [previous comparison](matlab_fresh_edits.md) found no consistent
 gain when a change moved the nested declaration to a different line.
 The [server study](https://github.com/etabrail/MATLAB-language-server/blob/f9265675071f4830540ab685e784923a8170c575/docs/structural-edits.md)

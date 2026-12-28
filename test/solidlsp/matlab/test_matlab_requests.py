@@ -231,7 +231,8 @@ def _link_directory(alias: Path, root: Path) -> None:
         subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True)
 
 
-def test_workspace_symbols_recheck_sibling_targets_and_preserve_wire_order(tmp_path: Path) -> None:
+@pytest.mark.parametrize("count", [4, 20])
+def test_workspace_symbols_recheck_sibling_targets_and_preserve_wire_order(tmp_path: Path, count: int) -> None:
     """Apply ignores in a package and recheck its location on the next request."""
     import pathspec
 
@@ -240,7 +241,7 @@ def test_workspace_symbols_recheck_sibling_targets_and_preserve_wire_order(tmp_p
     del cast(Any, ls).is_ignored_path
     package = root / "+pkg"
     package.mkdir()
-    names = [f"calc{i}" for i in reversed(range(20))]
+    names = [f"calc{i}" for i in reversed(range(count))]
     groups = []
     for name in names:
         path = package / f"{name}.m"
