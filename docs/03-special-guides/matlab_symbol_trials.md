@@ -1,5 +1,7 @@
 # Faster MATLAB workspace queries
 
+See [MATLAB reference request performance](matlab_reference_performance.md) for searches across callers.
+
 The median time to return all 512 qualified functions fell from
 **134.80 to 69.96 ms**. A lookup after one file changed fell from
 **10.90 to 4.53 ms**. Each improved in all 32 pairs. With a running

@@ -8,7 +8,6 @@ import os
 import pathlib
 from collections import deque
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, cast
@@ -599,19 +598,7 @@ class MatlabSymbolQuery:
             except OSError:
                 return DroppedReferenceLocation(uri=uri, path=path, reason="nonexistent_path")
 
-        uris = list(table.uris)
-        if os.name != "nt" or len(uris) < 32:
-            return [resolve(uri) for uri in uris]
-
-        # overlap Windows path lookups while preserving the order of files and diagnostics
-        def resolve_batch(batch: list[str]) -> list[_ResolvedSource | DroppedReferenceLocation | None]:
-            return [resolve(uri) for uri in batch]
-
-        workers = 4
-        size = (len(uris) + workers - 1) // workers
-        batches = (uris[i : i + size] for i in range(0, len(uris), size))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return [item for batch in pool.map(resolve_batch, batches) for item in batch]
+        return table.resolve_paths(resolve, parallel_threshold=32)
 
     def _admit_sources(self, source_table: MatlabSourceTable) -> tuple[dict[str, SymbolSourceSnapshot], list[DroppedReferenceLocation]]:
         """Filter sources before projecting the retained symbols and child links."""

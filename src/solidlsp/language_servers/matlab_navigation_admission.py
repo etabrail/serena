@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 from solidlsp.language_servers.matlab_external_targets import MatlabExternalTargets
 from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, proto_err
 from solidlsp.language_servers.matlab_sources import MatlabSourceViews
-from solidlsp.ls import DroppedLocationReason, SymbolBody
+from solidlsp.ls import DroppedLocationReason, ResolvedWorkspacePath, SymbolBody
 from solidlsp.ls_exceptions import StaleSymbolSourceError
 from solidlsp.navigation import NavigationEntity, NavigationRange
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
@@ -30,15 +31,29 @@ class MatlabNavigationAdmission:
         self.snapshots: dict[str, SymbolSourceSnapshot] = {}
         self.rejected: dict[str, DroppedLocationReason] = {}
 
-        # apply project policy to every source before reading any bodies
-        for uri in files.sources.uris:
-            abs_path, rel_path, reason = language_server._normalize_workspace_file_uri(uri, require_exists=True)
-            if reason is not None or abs_path is None or rel_path is None:
+        # share root lookups only within this response
+        authorities = language_server._get_configured_unc_authorities()
+        resolve_folder = cache(ResolvedWorkspacePath.resolve_folder)
+
+        def resolve(uri: str) -> ResolvedWorkspacePath | DroppedLocationReason:
+            record = files.sources.record(uri)
+            if record.authority and record.authority != "localhost" and record.authority not in authorities:
+                return "outside_repository"
+            return language_server._resolve_workspace_path(record.path, require_exists=True, resolve_folder=resolve_folder)
+
+        # apply project rules and bind each admitted target in wire order
+        paths = files.sources.resolve_paths(resolve, parallel_threshold=128)
+        for uri, path in zip(files.sources.uris, paths, strict=True):
+            if isinstance(path, str):
+                self.rejected[uri] = path
+            else:
+                abs_path, rel_path, reason = language_server._project_workspace_path(path)
+                if reason is None and abs_path is not None and rel_path is not None:
+                    self.snapshots[uri] = files.sources.admit(uri, abs_path, rel_path, resolved_path=path.resolved_path)
+                    continue
                 self.rejected[uri] = reason or "outside_repository"
-                if required_role is not None:
-                    self._require_uri(uri, required_role)
-                continue
-            self.snapshots[uri] = files.sources.admit(uri, abs_path, rel_path)
+            if required_role is not None:
+                self._require_uri(uri, required_role)
 
     def _require_uri(self, uri: str, role: str) -> None:
         if uri in self.rejected:

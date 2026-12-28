@@ -183,6 +183,20 @@ class ImplementingSymbolsResult:
     coverage: ImplementationCoverage = dataclasses.field(default_factory=ImplementationCoverage)
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedWorkspacePath:
+    """A workspace path and its target after containment checks."""
+
+    absolute_path: str
+    folder: str
+    resolved_path: str
+
+    @staticmethod
+    def resolve_folder(folder: str) -> str:
+        """Resolve a configured root for containment checks."""
+        return str(Path(folder).resolve())
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class ExternalDefinitionTarget:
     """Metadata for a symbol whose declaration resolves outside the repository (e.g., MATLAB toolbox/built-in)."""
@@ -3712,48 +3726,72 @@ class SolidLanguageServer(ABC):
         (untrusted symlink/junction containment before existence/ignore probes), optional existence,
         and root-relative ignore rules.
         """
+        result = self._resolve_workspace_path(abs_path, require_exists=require_exists)
+        if isinstance(result, str):
+            return None, None, result
+        return self._project_workspace_path(result, skip_ignored=skip_ignored, ignore_unsupported_files=ignore_unsupported_files)
+
+    def _resolve_workspace_path(
+        self,
+        abs_path: str,
+        *,
+        require_exists: bool,
+        resolve_folder: Callable[[str], str] = ResolvedWorkspacePath.resolve_folder,
+    ) -> ResolvedWorkspacePath | DroppedLocationReason:
+        """Check workspace membership and trust before probing for existence."""
         unc_authority = self._extract_unc_authority(abs_path)
         if unc_authority is not None and unc_authority not in self._get_configured_unc_authorities():
-            return None, None, "outside_repository"
+            return "outside_repository"
 
         matched_folder, matched_abs = self._match_workspace_folder(abs_path)
         if matched_folder is None:
-            return None, None, "outside_repository"
+            return "outside_repository"
 
         config = getattr(self, "config", None)
         is_trusted = bool(getattr(config, "is_project_trusted", False)) if config is not None else False
         if not is_trusted:
             if self._has_symlink_or_junction_on_path(matched_folder, matched_abs, include_root=False):
-                return None, None, "outside_repository"
+                return "outside_repository"
             try:
                 resolved_abs = str(Path(matched_abs).resolve())
-                resolved_folder = str(Path(matched_folder).resolve())
+                resolved_folder = resolve_folder(matched_folder)
                 if not self._is_path_within_folder(resolved_abs, resolved_folder):
-                    return None, None, "outside_repository"
+                    return "outside_repository"
             except OSError:
-                return None, None, "outside_repository"
+                return "outside_repository"
         else:
             # Even in trusted projects, enforce workspace containment on the resolved target
             try:
                 resolved_abs = str(Path(matched_abs).resolve())
             except OSError:
-                return None, None, "nonexistent_path" if require_exists else "outside_repository"
+                return "nonexistent_path" if require_exists else "outside_repository"
             folders = self._get_configured_workspace_folders()
             in_any_workspace = False
             for folder in folders:
                 try:
-                    resolved_ws = str(Path(folder).resolve())
+                    resolved_ws = resolve_folder(folder)
                 except OSError:
                     continue
                 if self._is_path_within_folder(resolved_abs, resolved_ws):
                     in_any_workspace = True
                     break
             if not in_any_workspace:
-                return None, None, "outside_repository"
+                return "outside_repository"
 
         if require_exists and not os.path.exists(matched_abs):
-            return None, None, "nonexistent_path"
+            return "nonexistent_path"
 
+        return ResolvedWorkspacePath(matched_abs, matched_folder, resolved_abs)
+
+    def _project_workspace_path(
+        self,
+        path: ResolvedWorkspacePath,
+        *,
+        skip_ignored: bool = True,
+        ignore_unsupported_files: bool = True,
+    ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
+        """Apply ignore rules to the lexical path and project it relative to the repository."""
+        matched_abs, matched_folder = path.absolute_path, path.folder
         if skip_ignored and self._is_ignored_in_workspace_folder(
             matched_abs, matched_folder, ignore_unsupported_files=ignore_unsupported_files
         ):
@@ -3769,12 +3807,7 @@ class SolidLanguageServer(ABC):
                 resolved_rel = PathUtils.get_relative_path(matched_abs, resolved_repo_root)
                 if resolved_rel is not None and not PathUtils.has_parent_segment(resolved_rel):
                     rel_path = resolved_rel
-        if rel_path is None:
-            try:
-                rel_path = str(Path(matched_abs).resolve())
-            except OSError:
-                rel_path = matched_abs
-        return matched_abs, rel_path, None
+        return matched_abs, rel_path if rel_path is not None else path.resolved_path, None
 
     def _normalize_workspace_file_uri(
         self,

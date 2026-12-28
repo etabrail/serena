@@ -1272,6 +1272,49 @@ def test_matlab_reference_groups_require_exact_target_and_owner_coverage_before_
             language_server.request_references_with_status("foo.m", 0, 9)
 
 
+def test_reference_admission_preserves_order_and_rechecks_files_between_requests(tmp_path: pathlib.Path) -> None:
+    language_server, server, root = _setup_refs_with_status_server(tmp_path)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    callers = [root / f"caller {i}.m" for i in reversed(range(130))]
+    callers[31] = root / "ignored" / "excluded.m"
+    callers[31].parent.mkdir()
+    for caller in callers:
+        caller.write_bytes(b"foo();\n")
+
+    # retain the server's order across ignored and missing files
+    groups = [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("target", target, "foo")], "sites": []}]
+    for i, caller in enumerate(callers):
+        owner = f"e{i}"
+        groups.append(
+            {
+                "revision": _v6_closed_source(caller),
+                "entities": [_v6_symbol_entity(owner, caller, f"caller{i}")],
+                "sites": [_reference_site(owner)],
+            }
+        )
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "target",
+        "symbolScope": "workspace",
+        "files": groups,
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+
+    # restore the first missing file and remove another before the second response
+    for i in (96, 3):
+        callers[i].unlink()
+        result = language_server.request_references_with_status("foo.m", 0, 9)
+        assert result.coverage.status == "partial"
+        assert [loc["relativePath"] for loc in result.locations] == [p.name for p in callers if p not in (callers[31], callers[i])]
+        reasons = [drop.reason for drop in result.coverage.dropped_locations]
+        assert reasons == (["ignored_path", "nonexistent_path"] if i > 31 else ["nonexistent_path", "ignored_path"])
+        callers[i].write_bytes(b"foo();\n")
+
+
 def test_matlab_references_with_status_dropped_locations_downgrade_complete_to_partial(tmp_path: pathlib.Path) -> None:
     language_server, server, root = _setup_refs_with_status_server(tmp_path)
     target = root / "foo.m"

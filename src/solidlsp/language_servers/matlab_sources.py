@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Collection, Iterable, KeysView
+from collections.abc import Callable, Collection, Iterable, KeysView
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import unquote, urlsplit
 
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
@@ -26,6 +27,9 @@ from solidlsp.symbol_source import (
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
     from solidlsp.ls import SymbolQueryFile
+
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +120,22 @@ class MatlabSourceTable:
     def uris(self) -> KeysView[str]:
         """Exact wire identities for coverage checks before project filtering."""
         return self._records.keys()
+
+    def resolve_paths(self, resolve: Callable[[str], _T], *, parallel_threshold: int) -> list[_T]:
+        """Resolve paths in ordered batches for one response."""
+        uris = list(self.uris)
+        if os.name != "nt" or len(uris) < parallel_threshold:
+            return [resolve(uri) for uri in uris]
+
+        # overlap Windows path lookups while preserving the order of files and diagnostics
+        def resolve_batch(batch: list[str]) -> list[_T]:
+            return [resolve(uri) for uri in batch]
+
+        workers = 4
+        size = (len(uris) + workers - 1) // workers
+        batches = (uris[i : i + size] for i in range(0, len(uris), size))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return [item for batch in pool.map(resolve_batch, batches) for item in batch]
 
     def record(self, uri: str) -> _SourceRecord:
         """Return the decoded source before project admission."""
