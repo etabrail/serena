@@ -17,8 +17,9 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
-NESTED_EDITS = ("fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
-DISK_EDITS = ("disk", "disk-large")
+NESTED_EDITS = ("format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
+DISK_LAYOUT_EDITS = ("disk-indent", "disk-format", "disk-format-large")
+DISK_EDITS = ("disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
 VISIT_EDITS = ("visit", "visit-body", "visit-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
@@ -96,7 +97,10 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
                 local = "advanceState"
             elif edits == "undo":
                 local, value = "advanceState", 1
-            if edits in STRUCTURAL_EDITS:
+            if edits == "format":
+                local = "advanceState"
+                text = formatted_source(name, edits, version - 2)
+            elif edits in STRUCTURAL_EDITS:
                 text = structural_source(name, local, value, version, edits, int(step))
             else:
                 text = nested_source(name, local, value, assignments=500 if edits == "fresh-large" else 0)
@@ -135,7 +139,18 @@ def nested_source(name: str, local: str, step: int, assignments: int = 0) -> str
     return f"function y = {name}(x)\n    y = {local}(x);\n{lines}    function z = {local}(v)\n        z = v + {step};\n    end\nend\n"
 
 
-def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], assignments: int) -> None:
+def formatted_source(name: str, edits: str, revision: int) -> str:
+    """Alternate indentation and move the nested function across ordinary comment lines."""
+    source = nested_source(name, "advanceState", 1, assignments=500 if edits == "disk-format-large" else 0)
+    if revision % 2:
+        return source
+    if edits != "disk-indent":
+        source = source.replace("    y = advanceState", "    % Apply the update.\n    y = advanceState")
+        source = source.replace("    function z", "\n    % Local calculation.\n    function z")
+    return source.replace("    ", "  ")
+
+
+def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], edits: str) -> None:
     """Time a watched file change and a subsequent line ending conversion."""
     from solidlsp.ls import SymbolQuery
     from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
@@ -148,7 +163,11 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], a
         path = root / f"+{package}" / f"+{part}" / f"{name}.m"
         uri = path.as_uri()
         local = f"step{step}"
-        text = nested_source(name, local, step, assignments)
+        if edits in DISK_LAYOUT_EDITS:
+            local = "advanceState"
+            text = formatted_source(name, edits, step // len(names))
+        else:
+            text = nested_source(name, local, step, assignments=500 if edits == "disk-large" else 0)
         query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + target), depth=1)
         samples = {}
         results = []
@@ -164,6 +183,10 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], a
             assert result.coverage.status == "complete" and len(result.matched_root_ids) == 1
             assert len(result.files) == 1 and isinstance(result.files[0].snapshot.evidence, DiskSourceEvidence)
             assert [s.qualified_name for s in result.files[0].symbols] == [target, f"{target}/{local}"]
+            selection = result.files[0].symbols[1].selection_range
+            start_pos, end_pos = selection["start"], selection["end"]
+            assert start_pos["line"] == end_pos["line"]
+            assert text.splitlines()[start_pos["line"]][start_pos["character"] : end_pos["character"]] == local
             results.append(result)
         assert results[0].files[0].snapshot.evidence != results[1].files[0].snapshot.evidence
         print(json.dumps(samples))
@@ -172,6 +195,8 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], a
 
 def disk_function(name: str, edits: str, value: int = 1) -> str:
     """Build the indexed function for a visit or a change to its literal."""
+    if edits == "disk-rename" or edits in DISK_LAYOUT_EDITS:
+        return formatted_source(name, edits, 1)
     lines = "    y = y + x;\n" * (500 if edits == "visit-large" else 0)
     return f"function y = {name}(x)\n    y = x + {value};\n{lines}end\n"
 
@@ -250,7 +275,7 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             first = ls.request_symbol_query(catalog)
             assert first.coverage.status == "complete" and len(first.files) == count
             if edits in DISK_EDITS:
-                run_disk_changes(ls, root, names, assignments=500 if edits == "disk-large" else 0)
+                run_disk_changes(ls, root, names, edits)
                 return
             if edits in VISIT_EDITS:
                 run_live_visits(ls, names, edits)
@@ -368,6 +393,8 @@ def main() -> None:
             "or alternate statement counts (structure). Undo holds name and value constant. "
             "Grow and shrink add or remove one assignment per round. Nested-body grows the inner function. "
             "Block and loop toggle control flow. New-block adds a fresh conditional each round. "
+            "Disk-rename starts with an indexed nested function. Disk-indent changes only indentation. "
+            "Format also changes blank lines and comments in an open file. Disk-format does the same on disk. "
             "Visit adds a nested function before discard. Visit-body changes only a literal. "
             "Visit-large includes 500 assignments on disk and in the open buffer. Other large modes add 500 assignments."
         ),

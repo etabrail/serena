@@ -8,6 +8,7 @@ files. An edit in a buffer that stayed open showed no consistent gain.
 
 See [fresh edits in an open buffer](matlab_fresh_edits.md) for the follow-up measurements.
 See [discarding an unsaved edit](matlab_discard.md) for measurements of disk reuse and catalog updates.
+See [watched edits and formatting](matlab_watched_edits.md) for edits to existing declarations.
 
 The [server study](https://github.com/etabrail/MATLAB-language-server/blob/e8ba032235e44f73abac331639a68e228bd95732/docs/file-visits.md)
 describes the two hypotheses and the four-build pilot. Reuse alone
