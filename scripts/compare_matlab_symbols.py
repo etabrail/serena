@@ -60,7 +60,15 @@ def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edi
     ls.request_symbol_query(queries[0])
     print("ready", flush=True)
     for version, _ in enumerate(sys.stdin, start=2):
-        text = source.replace("x + 1", "x + 2") if edits == "open" and version % 2 == 0 else source
+        if edits == "fresh":
+            # request a new nested declaration on every edit
+            local = f"step{version}"
+            text = f"function y = {name}(x)\n    y = {local}(x);\n    function z = {local}(v)\n        z = v + {version};\n    end\nend\n"
+            targets[0] = f"{names[0]}/{local}"
+            queries[0] = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + targets[0]))
+        else:
+            text = source.replace("x + 1", "x + 2") if edits == "open" and version % 2 == 0 else source
+
         start = perf_counter_ns()
         ls.server.notify.did_change_text_document({"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]})
         first = ls.request_symbol_query(queries[0])
@@ -207,15 +215,17 @@ def main() -> None:
     parser.add_argument("--layout", choices=("simple", "nested"), default="simple")
     parser.add_argument(
         "--edits",
-        choices=("reparse", "open"),
+        choices=("reparse", "open", "fresh"),
         default="",
-        help="Recommit identical text or alternate open buffer contents before two exact queries",
+        help="Recommit the same text, alternate open buffers or query a new nested function on each live MATLAB edit",
     )
     parser.add_argument("--matlab", type=Path, help="Run built servers with a local MATLAB installation instead of the source harness")
     parser.add_argument("--folders", type=int, default=1, help="Number of packages in each live workspace")
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.edits == "fresh" and not args.matlab:
+        parser.error("--edits fresh requires --matlab to parse each new declaration")
     with args.output.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(["files", "layout", "round", "position", "variant", *measurement_columns(args.matlab, args.edits)])

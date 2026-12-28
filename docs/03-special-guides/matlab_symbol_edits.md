@@ -6,6 +6,8 @@ The updated server returned the current document version sooner in
 58 of 64 pairs. After the parse was already in the index, the median
 lookup fell **74.2%**. The two measurements cover different work.
 
+The [live edit study](matlab_live_edits.md) follows the remaining wait through the MATLAB response.
+
 ## What varied
 
 The [previous study](matlab_symbol_admission.md) found that a change
