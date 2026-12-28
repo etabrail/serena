@@ -6499,6 +6499,18 @@ def test_matlab_symbol_query_protocol_admission_selectors_and_body_hydration(
     assert file_res_disabled.coverage.status == "complete"
     assert [rec.name for group in file_res_disabled.files for rec in group.symbols] == ["compile"]
 
+    # allow coincident endpoints and enforce containment at both columns
+    response = mock_server.send_request.return_value
+    outer = {"start": {"line": 0, "character": 2}, "end": {"line": 2, "character": 3}}
+    symbol = {**make_sym("s1", "compile"), "range": outer, "selectionRange": outer}
+    mock_server.send_request.return_value = {**response, "files": [make_file(valid_file, [symbol], sha=valid_sha)]}
+    selection = ls.request_symbol_query(file_query).files[0].symbols[0]
+    assert selection.selection_range == selection.range == outer
+    for endpoint, line, column in (("start", 0, 1), ("end", 2, 4)):
+        symbol["selectionRange"] = {**outer, endpoint: {"line": line, "character": column}}
+        with pytest.raises(SolidLSPException, match="selectionRange must lie within range"):
+            ls.request_symbol_query(file_query)
+
     # 3. Revision-checked body hydration on BOM+CRLF file & StaleSymbolSourceError on drift
     from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot
 

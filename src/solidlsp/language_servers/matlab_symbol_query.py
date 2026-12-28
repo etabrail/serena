@@ -9,12 +9,13 @@ import pathlib
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
-from solidlsp.language_servers.matlab_navigation_files import parse_range, range_within, validate_lsp_range
+from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable
 from solidlsp.ls import CatalogSymbolRecord, SymbolQuery, SymbolQueryCoverage, SymbolQueryFile, SymbolQueryResult
@@ -301,6 +302,11 @@ class MatlabSymbolQuery:
 
         return max_remaining
 
+    @staticmethod
+    def _position_key(position: ls_types.Position) -> tuple[int, int]:
+        """Order validated LSP positions by line and then UTF-16 column."""
+        return position["line"], position["character"]
+
     def _decode_catalog(self, payload: dict[str, Any]) -> _Catalog:
         """Verify file groups, symbol identities, forest structure and traversal depth before admission."""
         matched_root_ids = self._parse_string_list(payload.get("matchedRootIds"), "matchedRootIds")
@@ -392,10 +398,9 @@ class MatlabSymbolQuery:
 
                 sym_range = validate_lsp_range(sym_dict.get("range"), self._METHOD, f"{ctx}.range", exact_keys=True)
                 sel_range = validate_lsp_range(sym_dict.get("selectionRange"), self._METHOD, f"{ctx}.selectionRange", exact_keys=True)
-                if not range_within(
-                    parse_range(sel_range, self._METHOD, f"{ctx}.selectionRange"),
-                    parse_range(sym_range, self._METHOD, f"{ctx}.range"),
-                ):
+                if self._position_key(sel_range["start"]) < self._position_key(sym_range["start"]) or self._position_key(
+                    sel_range["end"]
+                ) > self._position_key(sym_range["end"]):
                     raise self._error(f"{ctx}.selectionRange must lie within range.")
 
                 rec = CatalogSymbolRecord(
@@ -489,10 +494,9 @@ class MatlabSymbolQuery:
             return os.path.normpath(os.path.join(resolved_matched, rel))
         return aligned
 
-    def _scope_folder(self, path: str) -> str | None:
-        """Find the configured folder that permits this file in the requested view."""
+    def _scope_folder(self, canonical_path: str) -> str | None:
+        """Find the configured folder that permits this canonical path in the requested view."""
         ls = self._ls
-        canonical_path = self._canonicalize_for_scope(path)
         if self._query.scope_kind == "workspace":
             return next((f for f in self._indexed_folders if ls._is_path_within_folder(canonical_path, f)), None)
 
@@ -561,6 +565,12 @@ class MatlabSymbolQuery:
         configured_unc = ls._get_configured_unc_authorities()
         admitted_sources: dict[str, SymbolSourceSnapshot] = {}
         dropped_locations: list[DroppedReferenceLocation] = []
+
+        # resolve each workspace root once for this response
+        @cache
+        def resolve_folder(folder: str) -> str:
+            return str(pathlib.Path(folder).resolve())
+
         for src_uri in source_table.uris:
             parsed_uri = urlparse(src_uri)
             uri_netloc = parsed_uri.netloc.lower()
@@ -589,7 +599,7 @@ class MatlabSymbolQuery:
                     continue
                 try:
                     resolved_abs = str(pathlib.Path(canonical_path).resolve())
-                    resolved_folder = str(pathlib.Path(matched_folder).resolve())
+                    resolved_folder = resolve_folder(matched_folder)
                     if not ls._is_path_within_folder(resolved_abs, resolved_folder):
                         dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=canonical_path, reason="outside_repository"))
                         continue
@@ -606,7 +616,7 @@ class MatlabSymbolQuery:
                 in_any_workspace = False
                 for folder in self._all_folders:
                     try:
-                        resolved_ws = str(pathlib.Path(folder).resolve())
+                        resolved_ws = resolve_folder(folder)
                     except OSError:
                         continue
                     if ls._is_path_within_folder(resolved_abs, resolved_ws):
@@ -640,7 +650,7 @@ class MatlabSymbolQuery:
                         dropped_locations.append(DroppedReferenceLocation(uri=src_uri, path=ws_rel_path, reason="ignored_path"))
                         continue
 
-            admitted_sources[src_uri] = source_table.admit(src_uri, canonical_path, rel_path)
+            admitted_sources[src_uri] = source_table.admit(src_uri, canonical_path, rel_path, resolved_path=resolved_abs)
 
         return admitted_sources, dropped_locations
 

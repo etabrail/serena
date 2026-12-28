@@ -99,10 +99,10 @@ class MatlabSourceTable:
         """Resolve workspace aliases only for paths admitted by the project."""
         return os.path.normcase(os.path.realpath(absolute_path))
 
-    def admit(self, uri: str, absolute_path: str, relative_path: str) -> SymbolSourceSnapshot:
-        """Bind a record once after checking scope, trust and ignore rules."""
+    def admit(self, uri: str, absolute_path: str, relative_path: str, *, resolved_path: str | None = None) -> SymbolSourceSnapshot:
+        """Bind a record to the file resolved during project admission."""
         evidence = self._records[uri]
-        key = self._local_key(absolute_path)
+        key = self._local_key(absolute_path) if resolved_path is None else os.path.normcase(resolved_path)
         if key in self._admitted_keys:
             raise SolidLSPException(f"Invalid {self._method} response: duplicate source for one workspace file.")
         if self._submitted:
