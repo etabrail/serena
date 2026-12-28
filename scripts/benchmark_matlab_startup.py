@@ -1,4 +1,4 @@
-"""Measure new MATLAB sessions through the first complete Serena workspace query."""
+"""Measure new MATLAB sessions through attachment or the first complete Serena workspace query."""
 
 import argparse
 import csv
@@ -25,6 +25,7 @@ class StartupTrace(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self.start = perf_counter()
+        self.attached_ms: int | None = None
         self.times: dict[str, int] = {"retries": 0}
 
     def elapsed_ms(self) -> int:
@@ -36,6 +37,8 @@ class StartupTrace(logging.Handler):
             self.times["launch_ms"] = self.elapsed_ms()
         elif "Started MATLAB (session" in message:
             self.times["connection_ms"] = self.elapsed_ms()
+        elif "MVM attach success" in message:
+            self.attached_ms = self.elapsed_ms()
         elif "Retrying attach" in message:
             self.times["retries"] += 1
         elif "Workspace parse counts " in message:
@@ -58,11 +61,13 @@ class StartupTrace(logging.Handler):
             self.times.update(index_ms=counts["elapsedMs"], indexed=counts["indexed"])
 
 
-def measure(server: Path, matlab: Path, project: Path, data: Path, expected: dict[str, list[str]]) -> dict[str, int]:
+def measure(server: Path, matlab: Path, project: Path, data: Path, expected: dict[str, list[str]] | None) -> dict[str, int]:
     settings = SolidLSPSettings(
         solidlsp_dir=str(data / "ls"),
         project_data_path=str(data / "data"),
-        ls_specific_settings={LanguageServerId.MATLAB: {"server_script": str(server), "matlab_path": str(matlab)}},
+        ls_specific_settings={
+            LanguageServerId.MATLAB: {"server_script": str(server), "matlab_path": str(matlab), "index_workspace": expected is not None}
+        },
     )
     logger = logging.getLogger(MatlabLanguageServer.__module__)
     trace = StartupTrace()
@@ -72,6 +77,12 @@ def measure(server: Path, matlab: Path, project: Path, data: Path, expected: dic
         try:
             ls.start()
             trace.times["ready_ms"] = trace.elapsed_ms()
+            if expected is None:
+                if trace.attached_ms is None:
+                    raise AssertionError("Startup returned without MVM attachment")
+                trace.times["attached_ms"] = trace.attached_ms
+                trace.times["launch_to_attach_ms"] = trace.attached_ms - trace.times["launch_ms"]
+                return trace.times
             result = ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
             trace.times["first_ms"] = trace.elapsed_ms()
             catalog = {Path(file.snapshot.relative_path).as_posix(): [symbol.name for symbol in file.symbols] for file in result.files}
@@ -91,6 +102,9 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--files", type=int, default=200)
     parser.add_argument("--folders", type=int, default=1, help="Distribute the functions across this many folders")
+    parser.add_argument(
+        "--ready-only", action="store_true", help="Disable workspace indexing and stop each fresh session after MVM attachment"
+    )
     parser.add_argument("--cold-only", action="store_true", help="Start every session with an empty parse cache")
     parser.add_argument("--workload", choices=("simple", "branches", "mixed"), default="simple")
     parser.add_argument("--output", type=Path, required=True)
@@ -122,6 +136,21 @@ def main() -> None:
         "folders",
         "position",
     ]
+    if args.ready_only:
+        fields = [
+            "round",
+            "server",
+            "position",
+            "files",
+            "folders",
+            "workload",
+            "launch_ms",
+            "connection_ms",
+            "attached_ms",
+            "launch_to_attach_ms",
+            "ready_ms",
+            "retries",
+        ]
     with temporary_project() as project, args.output.open("w", newline="", encoding="utf-8") as output:
         writer = csv.DictWriter(output, fields, lineterminator="\n")
         writer.writeheader()
@@ -152,24 +181,28 @@ def main() -> None:
         for iteration in range(1, args.rounds + 1):
             for position, (number, server) in enumerate(servers, 1):
                 data = project.parent / f"round{iteration}-server{number}"
-                for cache in ("empty",) if args.cold_only else ("empty", "saved"):
-                    timings = measure(server.resolve(), args.matlab.resolve(), project, data, expected)
-                    if len(expected) != timings["indexed"] or (
+                sessions = ("empty",) if args.cold_only or args.ready_only else ("empty", "saved")
+                for cache in sessions:
+                    timings = measure(server.resolve(), args.matlab.resolve(), project, data, None if args.ready_only else expected)
+                    if args.ready_only:
+                        if "indexed" in timings or "parsed" in timings:
+                            raise AssertionError(f"Unexpected workspace activity {timings}")
+                    elif len(expected) != timings["indexed"] or (
                         "parsed" in timings and timings["parsed"] != (len(expected) if cache == "empty" else 0)
                     ):
                         raise AssertionError(f"Unexpected {cache} cache coverage {timings}")
-                    writer.writerow(
-                        dict(
-                            round=iteration,
-                            server=number,
-                            cache=cache,
-                            files=args.files,
-                            workload=args.workload,
-                            folders=args.folders,
-                            position=position,
-                            **timings,
-                        )
+                    row = dict(
+                        round=iteration,
+                        server=number,
+                        files=args.files,
+                        workload=args.workload,
+                        folders=args.folders,
+                        position=position,
+                        **timings,
                     )
+                    if not args.ready_only:
+                        row["cache"] = cache
+                    writer.writerow(row)
                     output.flush()
                     print(iteration, number, cache, timings, flush=True)
             servers.reverse()

@@ -1,5 +1,7 @@
 # Cold MATLAB startup and indexing in large workspaces
 
+See the [startup follow-up](matlab_ready.md) for launch to attachment with indexing disabled.
+
 Grouping eligible functions cut median cold index time by **43.7%**
 at 1,024 files and **64.7%** at 2,048 files. The mixed project
 with 1,025 files in 17 folders took **31.1%** less time to index.
