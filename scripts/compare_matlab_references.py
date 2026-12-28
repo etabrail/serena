@@ -7,12 +7,14 @@ import csv
 import gc
 import json
 import os
+import shutil
 import subprocess
 import sys
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from time import perf_counter_ns
+from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic, perf_counter_ns, sleep
 from typing import Any, TextIO
 from unittest.mock import patch
 
@@ -85,8 +87,9 @@ def run_worker(
     alternate: bool,
     spread_over: int = 0,
     sweep: bool = False,
+    cold: str = "reuse",
 ) -> None:
-    """Measure complete requests through a persistent server."""
+    """Measure requests through one server instance."""
     import solidlsp
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
     from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
@@ -139,7 +142,23 @@ def run_worker(
             ls = launcher.create_language_server(root, is_project_trusted=trusted)
 
         try:
+            started = perf_counter_ns()
             ls.start()
+            ready = perf_counter_ns()
+
+            # optionally complete workspace analysis without making a reference request
+            if cold == "indexed":
+                reply = ls.server.send_request(
+                    "matlab/querySymbols",
+                    {
+                        "scope": {"kind": "workspace"},
+                        "selector": {"kind": "namePath", "segments": [{"name": "callee"}], "matchMode": "exact"},
+                        "view": "physical",
+                        "depth": 0,
+                    },
+                )
+                assert isinstance(reply, dict) and reply["outcome"] == "analyzed", reply
+            indexed = perf_counter_ns()
             if not matlab:
                 assert not launcher.stats_path.exists(), "Use the same navigation harness with recordStats support in both checkouts"
             if impact:
@@ -210,6 +229,8 @@ def run_worker(
                         ]
                         assert actual == expected, (len(actual), actual[:3])
                         representation = repr(result)
+                    if cold != "reuse":
+                        sample.extend([ready - started, indexed - ready if cold == "indexed" else 0, start + total_ns - started])
                     print(json.dumps(sample))
                     print(representation, flush=True)
         finally:
@@ -218,13 +239,35 @@ def run_worker(
             ls.stop(shutdown_timeout=12)
 
 
+@contextmanager
+def temporary_project() -> Iterator[Path]:
+    """Provide a project directory for all workers in one comparison."""
+    parent = Path(mkdtemp()).resolve()
+    try:
+        yield parent / "project"
+    finally:
+        # MATLAB can hold the working directory open briefly on Windows after shutdown
+        deadline = monotonic() + 10
+        while True:
+            try:
+                shutil.rmtree(parent)
+                break
+            except PermissionError as error:
+                if sys.platform != "win32" or error.winerror != 32 or monotonic() >= deadline:
+                    raise
+                sleep(0.1)
+
+
 def compare(args: argparse.Namespace, output: TextIO) -> None:
-    """Rotate workers each round or run separate live sessions in argument order."""
+    """Compare full results across fresh or persistent sessions."""
     writer = csv.writer(output, lineterminator="\n")
     workload = {"files": args.files, "callers": args.callers, "sites": args.sites}
     if args.impact:
         workload["local_seeds"] = args.local_seeds
         workload["indirect"] = int(args.indirect)
+    if args.fresh:
+        workload["fresh"] = 1
+        workload["after_index"] = int(args.after_index)
     if args.warmups != 4:
         workload["warmups"] = args.warmups
     if args.sweep:
@@ -238,9 +281,9 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     workload["vary_columns"] = int(args.vary_columns)
     workload["trusted"] = int(not args.untrusted)
     gc_columns = ["gc0_ms", "gc1_ms", "gc2_ms"] if args.trace_gc else []
-    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms", *gc_columns])
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve() / "project"
+    startup_columns = ["start_ms", "barrier_ms", "first_result_ms"] if args.fresh else []
+    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms", *gc_columns, *startup_columns])
+    with temporary_project() as root:
         make_project(
             root,
             args.files,
@@ -255,8 +298,12 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
             args.mixed,
             args.sweep,
         )
+        # start fresh workers sequentially so a competitor cannot index during the timed request
         separate_sessions = args.matlab and not args.interleave_live
-        groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
+        if args.fresh:
+            groups = [[args.pair[(i + position) % len(args.pair)]] for i in range(args.rounds) for position in range(len(args.pair))]
+        else:
+            groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
         references: dict[int, str] = {}
         for session, group in enumerate(groups, start=1):
             with ExitStack() as stack:
@@ -281,6 +328,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "alternate" if args.alternate else "repeat",
                         str(args.files if args.spread or args.sweep else 0),
                         "sweep" if args.sweep else "fixed",
+                        "indexed" if args.after_index else "fresh" if args.fresh else "reuse",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -290,7 +338,9 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                     workers.append((label, worker.stdin, worker.stdout))
 
                 # optionally include the first search and its workspace preparation
-                for i in range(-args.warmups, args.rounds):
+                trial, slot = divmod(session - 1, len(args.pair))
+                rounds = range(trial, trial + 1) if args.fresh else range(-args.warmups, args.rounds)
+                for i in rounds:
                     # reverse the sequence so each hit count sees both launch positions
                     if args.sweep:
                         query = (0, 1, 2, 3, 3, 2, 1, 0)[i % 8]
@@ -303,7 +353,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         result = reply.readline()
                         assert result and references.setdefault(query, result) == result, (label, i)
                         if i >= 0:
-                            order = session if separate_sessions else position
+                            order = slot + 1 if args.fresh else session if separate_sessions else position
                             writer.writerow([*workload.values(), i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]])
                     output.flush()
                     workers.append(workers.pop(0))
@@ -328,11 +378,17 @@ def main() -> None:
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
     parser.add_argument("--warmups", type=int, default=4, help="Number of untimed requests per worker")
+    parser.add_argument("--fresh", action="store_true", help="Start one worker per query with no warmups, rotating launch order")
+    parser.add_argument("--after-index", action="store_true", help="Wait for a workspace symbol query before the first live reference")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
     parser.add_argument("--interleave-live", action="store_true", help="Keep one MATLAB session per pair and rotate queries each round")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.after_index and not (args.fresh and args.matlab):
+        parser.error("--after-index requires --fresh and --matlab")
+    if args.fresh:
+        args.warmups = 0
     with args.output.open("w", encoding="utf-8", newline="") as output:
         compare(args, output)
 
@@ -353,6 +409,7 @@ if __name__ == "__main__":
             sys.argv[12] == "alternate",
             int(sys.argv[13]),
             sys.argv[14] == "sweep",
+            sys.argv[15],
         )
     else:
         main()

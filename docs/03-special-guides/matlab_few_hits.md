@@ -1,5 +1,7 @@
 # MATLAB reference searches with one to four hits
 
+See the [cold search follow-up](matlab_cold_references.md) for fresh sessions.
+
 ## Live results
 
 The updated pair reduced median time from **7.162 to 4.892 ms**
