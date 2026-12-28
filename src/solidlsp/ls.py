@@ -3707,6 +3707,10 @@ class SolidLanguageServer(ABC):
             ws_rel_path = os.path.relpath(abs_path, effective_root)
         except ValueError:
             return True
+        return self._is_ignored_relative_path(ws_rel_path, effective_root, ignore_unsupported_files)
+
+    def _is_ignored_relative_path(self, ws_rel_path: str, effective_root: str, ignore_unsupported_files: bool) -> bool:
+        """Apply ignore rules in the selected workspace folder."""
         if ws_rel_path == ".":
             return False
         if "is_ignored_path" in self.__dict__:
@@ -3792,6 +3796,16 @@ class SolidLanguageServer(ABC):
     ) -> tuple[str | None, str | None, DroppedLocationReason | None]:
         """Apply ignore rules to the lexical path and project it relative to the repository."""
         matched_abs, matched_folder = path.absolute_path, path.folder
+
+        # use the normalized lexical suffix for both ignore matching and display
+        prefix = os.path.join(self.repository_root_path, "")
+        if matched_abs.startswith(prefix) and len(matched_abs) > len(prefix):
+            relative = matched_abs[len(prefix) :]
+            if skip_ignored and self._is_ignored_relative_path(relative, self.repository_root_path, ignore_unsupported_files):
+                return None, None, "ignored_path"
+            return matched_abs, relative, None
+
+        # resolve alternate root spellings and additional workspace folders
         if skip_ignored and self._is_ignored_in_workspace_folder(
             matched_abs, matched_folder, ignore_unsupported_files=ignore_unsupported_files
         ):

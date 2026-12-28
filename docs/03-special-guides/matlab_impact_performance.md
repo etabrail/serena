@@ -1,5 +1,7 @@
 # MATLAB test-impact request performance
 
+See [workspace scans and path projection](matlab_workspace_paths.md) for the next set of trials.
+
 A live MATLAB R2026b request took **37.470 ms** in the median, down
 from **117.625 ms**. The request traced one function through 32 callers
 to 32 test scripts. It also selected 15 local functions in the seed file.

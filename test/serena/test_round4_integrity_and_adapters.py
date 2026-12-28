@@ -260,7 +260,7 @@ def test_save_edited_file_forces_sibling_resync_and_exception_discards_noop_dirt
 
 def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_and_external(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    ext = tmp_path / "external"
+    ext = tmp_path / "repo-other"
     (repo / "generated").mkdir(parents=True)
     (ext / "generated").mkdir(parents=True)
     (ext / "src").mkdir(parents=True)
@@ -304,6 +304,24 @@ def test_workspace_folder_ignore_evaluates_against_matched_root_for_both_repo_an
     assert ls._is_ignored_in_workspace_folder(str(ext / "generated" / "b.py"), str(ext)) is True
     assert ls._is_ignored_in_workspace_folder(str(ext / "src" / "ok.py"), str(ext)) is False
     assert ls._is_ignored_in_workspace_folder(str(ext / "node_modules" / "c.py"), str(ext)) is True
+
+    # project nested repository files and apply root-relative ignore rules
+    source = repo / "src" / "Mixed Case.py"
+    source.parent.mkdir()
+    source.write_text("x = 5\n", encoding="utf-8")
+    assert ls._normalize_workspace_abs_path(str(source), require_exists=True) == (str(source), str(source.relative_to(repo)), None)
+    ls._abs_workspace_folders_all.insert(0, str(repo / "generated"))
+    ignored = repo / "generated" / "a.py"
+    assert ls._normalize_workspace_abs_path(str(ignored), require_exists=True) == (None, None, "ignored_path")
+    assert ls._normalize_workspace_abs_path(str(ignored), require_exists=True, skip_ignored=False) == (
+        str(ignored),
+        str(ignored.relative_to(repo)),
+        None,
+    )
+
+    # preserve the external workspace root for a sibling with the same name prefix
+    other = ext / "src" / "ok.py"
+    assert ls._normalize_workspace_abs_path(str(other), require_exists=True) == (str(other), os.path.relpath(other, repo), None)
 
 
 def test_tcp_reader_from_previous_session_cannot_close_restarted_socket() -> None:

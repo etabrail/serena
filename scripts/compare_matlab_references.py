@@ -16,7 +16,7 @@ from typing import Any, TextIO
 from unittest.mock import patch
 
 
-def make_project(root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int) -> None:
+def make_project(root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int, indirect: bool) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
     for i in range(files + 1):
@@ -27,10 +27,11 @@ def make_project(root: Path, files: int, callers: int, sites: int, impact: bool,
             source += "".join(f"function y = helper{j}(x)\n    y = x;\nend\n" for j in range(local_seeds))
         (root / f"{name}.m").write_bytes(source.encode())
         if impact and 0 < i <= callers:
-            (root / f"test_{name}.m").write_bytes(f"y = {name}(1);\nassert(y == 2);\n".encode())
+            call = f"feval('{name}', 1)" if indirect else f"{name}(1)"
+            (root / f"test_{name}.m").write_bytes(f"y = {call};\nassert(y == 2);\n".encode())
 
 
-def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int) -> None:
+def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int, trusted: bool) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -48,7 +49,7 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, 
                 project_data_path=str(data / "data"),
                 ls_specific_settings={LanguageServerId.MATLAB: {"server_script": str(server / "out/index.js"), "matlab_path": matlab}},
             )
-            ls = MatlabLanguageServer(LanguageServerConfig(ls_id=LanguageServerId.MATLAB), str(root), settings)
+            ls = MatlabLanguageServer(LanguageServerConfig(ls_id=LanguageServerId.MATLAB, is_project_trusted=trusted), str(root), settings)
         else:
             from test.solidlsp.matlab.contract_stdio import PairedMatlabServer
 
@@ -70,7 +71,7 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, 
                 "pathMap": {f.stem: f.as_uri() for f in root.glob("*.m")},
             }
             launcher = peer.write_launcher(data, fixture)
-            ls = launcher.create_language_server(root)
+            ls = launcher.create_language_server(root, is_project_trusted=trusted)
 
         try:
             ls.start()
@@ -136,10 +137,12 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     workload = {"files": args.files, "callers": args.callers, "sites": args.sites}
     if args.impact:
         workload["local_seeds"] = args.local_seeds
+        workload["indirect"] = int(args.indirect)
+    workload["trusted"] = int(not args.untrusted)
     writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms"])
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
-        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds)
+        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect)
         groups = [[pair] for pair in args.pair] if args.matlab else [args.pair]
         reference = None
         for session, group in enumerate(groups, start=1):
@@ -159,6 +162,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         args.matlab,
                         "impact" if args.impact else "references",
                         str(args.local_seeds),
+                        "untrusted" if args.untrusted else "trusted",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -190,6 +194,8 @@ def main() -> None:
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
     parser.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
+    parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
+    parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
@@ -202,7 +208,14 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
         run_worker(
-            Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6], sys.argv[7] == "impact", int(sys.argv[8])
+            Path(sys.argv[2]),
+            Path(sys.argv[3]),
+            int(sys.argv[4]),
+            int(sys.argv[5]),
+            sys.argv[6],
+            sys.argv[7] == "impact",
+            int(sys.argv[8]),
+            sys.argv[9] == "trusted",
         )
     else:
         main()
