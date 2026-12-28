@@ -18,6 +18,7 @@ from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
 from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector, SymbolQueryResult
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.settings import SolidLSPSettings
+from solidlsp.symbol_source import OpenSourceEvidence
 
 
 def package_file(root: Path, package: str, fixture: dict[str, Any]) -> dict[str, Any]:
@@ -57,7 +58,9 @@ def package_file(root: Path, package: str, fixture: dict[str, Any]) -> dict[str,
 class SymbolBenchmark:
     """Run the adapter and the server's stdio fixture in one persistent session."""
 
-    def __init__(self, server: Path, root: Path, process: subprocess.Popen[str], count: int, *, nested: bool = False) -> None:
+    def __init__(
+        self, server: Path, root: Path, process: subprocess.Popen[str], count: int, *, nested: bool = False, open_edits: bool = False
+    ) -> None:
         self.process = process
         self.samples: dict[str, list[float]] = defaultdict(list)
         self.ls = MatlabLanguageServer(
@@ -75,12 +78,21 @@ class SymbolBenchmark:
         self.ls.server.send_request = self.send_request
 
         # build a real file tree before timing the indexed queries
-        fixture = json.loads((server / "tests/fixtures/matlab-navigation.json").read_text(encoding="utf-8"))["fixtures"]["basic_function"]
+        fixtures = json.loads((server / "tests/fixtures/matlab-navigation.json").read_text(encoding="utf-8"))["fixtures"]
+        callee = fixtures["basic_function"]["callee"]
         folder = root / "model tools" / "test suite" / "calc-\u00e9" / "+shared" / "+math" if nested else root
         folder.mkdir(parents=True, exist_ok=True)
         prefix = "shared.math." if nested else ""
         self.names = [f"{prefix}pkg{i}.callee" for i in range(count)]
-        self.files = [package_file(folder, f"pkg{i}", fixture["callee"]) for i in range(count)]
+        self.open_version = 0
+        self.revisions: list[dict[str, Any]] = []
+        first = callee
+        if open_edits:
+            # both bodies have the same declaration and selection ranges as callee
+            self.revisions = [fixtures["outgoing_races"][key] for key in ("helperV1", "helperV2")]
+            first = {**callee, **self.revisions[0], "declarationName": "helper"}
+            self.names[0] = f"{prefix}pkg0.helper"
+        self.files = [package_file(folder, f"pkg{i}", first if i == 0 else callee) for i in range(count)]
         self.exchange({"op": "init", "workspaceFolderUris": [root.as_uri()], "files": self.files})
         self.all_symbols = SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector())
 
@@ -113,15 +125,39 @@ class SymbolBenchmark:
         assert sorted(s.qualified_name or "" for f in result.files for s in f.symbols) == sorted(expected)
         return result
 
-    def run_round(self, i: int) -> list[SymbolQueryResult]:
-        """Time one revision change, two lookups and a full catalog request."""
-        # advance the index revision without changing the expected declarations
-        self.exchange({"op": "setFile", "file": self.files[i % len(self.files)]})
+    def run_lookups(self, i: int) -> list[SymbolQueryResult]:
+        """Commit a parse and time exact lookups in the changed file and its neighbor."""
+        index = 0 if self.revisions else i % len(self.files)
+        file = self.files[index]
+        if self.revisions:
+            self.open_version += 1
+            revision = self.revisions[self.open_version % len(self.revisions)]
+            file = {
+                **file,
+                "openDocument": {"version": self.open_version, "text": revision["source"]},
+                "normalizedSourceText": revision["source"],
+                "textUtf8Sha256": revision["sha256"],
+            }
+
+        # time the write separately from each query
+        start = perf_counter_ns()
+        self.exchange({"op": "setFile", "file": file})
+        self.samples["commit"].append((perf_counter_ns() - start) / 1e6)
         results = []
         for offset, label in enumerate(("reindexed", "warm")):
-            name = self.names[(i + offset) % len(self.names)]
+            name = self.names[(index + offset) % len(self.names)]
             query = SymbolQuery(scope_kind="workspace", selector=self.ls.parse_symbol_query_selector("/" + name))
             results.append(self.measure(label, query, [name]))
+            self.samples[label + "_rpc"].append(self.exchange_ms)
+
+        if self.revisions:
+            evidence = results[0].files[0].snapshot.evidence
+            assert isinstance(evidence, OpenSourceEvidence) and evidence.open_version == self.open_version
+        return results
+
+    def run_round(self, i: int) -> list[SymbolQueryResult]:
+        """Time one revision change, two lookups and a full catalog request."""
+        results = self.run_lookups(i)
 
         # replay exactly the same response to isolate wire decoding from disk admission
         results.append(self.measure("all", self.all_symbols, self.names))

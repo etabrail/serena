@@ -6,6 +6,8 @@ median on 1,024 functions in eight packages. The new pair won all
 These results measure requests in a running session. They exclude
 startup, indexing, body reads and rendering.
 
+See the [follow-up on edits in 4,096 packages](matlab_symbol_edits.md) for the first lookup after a change.
+
 ## Live comparison
 
 The baseline used Serena `59b643a3` and MATLAB-language-server
