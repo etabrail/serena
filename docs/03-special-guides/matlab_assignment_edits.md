@@ -11,6 +11,8 @@ hold the server fixed within each trial. This isolates the cost of
 reading a package directory in Serena from the cost of a MATLAB
 parse after an edit. Do not add the two reductions.
 
+See [local variable edits](matlab_local_edits.md) for the follow-up on new bindings and references.
+
 ## Time from an edit to the first result
 
 The baseline used MATLAB-language-server `488b65a`. The updated worker

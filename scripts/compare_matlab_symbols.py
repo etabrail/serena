@@ -17,10 +17,21 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
-REPLACEMENTS = ("replace", "replace-large", "replace-span", "replace-local")
+LOCAL_EDITS = (
+    "replace-local",
+    "local-references",
+    "local-followup",
+    "local-comment",
+    "local-large",
+    "local-input",
+    "local-chain",
+    "local-insert",
+    "local-capture",
+)
+REPLACEMENTS = ("replace", "replace-large", "replace-span", *LOCAL_EDITS)
 NESTED_EDITS = (*REPLACEMENTS, "format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
 DISK_LAYOUT_EDITS = ("disk-indent", "disk-format", "disk-format-large")
-DISK_EDITS = ("disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
+DISK_EDITS = ("disk-local", "disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
 VISIT_EDITS = ("visit", "visit-body", "visit-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
@@ -78,11 +89,100 @@ def replacement_source(name: str, edits: str, revision: int) -> str:
     body = statements[revision % len(statements)]
     if edits == "replace-span" and revision % 2 == 0:
         body += "\n    y = abs(y);\n    y = y + x;"
-    if edits == "replace-local" and revision % 2 == 0:
-        body = f"offset = x + {revision};\n    y = y - offset;"
 
-    source = nested_source(name, "advanceState", 1, assignments=500 if edits == "replace-large" else 0)
+    # alternate between a local binding and a direct expression
+    if edits in LOCAL_EDITS or edits == "disk-local":
+        if revision % 2 == 0:
+            body = f"offset = x + {revision};\n    y = y - offset;"
+            if edits == "local-chain":
+                body = f"offset = x + {revision};\n    adjusted = abs(offset);\n    y = y - adjusted;"
+        if edits == "local-input":
+            body = "scale = x + 1;\n    " + body.replace("offset = x", "offset = scale")
+        if edits == "local-insert":
+            body = (body + "\n    " if revision % 2 == 0 else "") + "y = y + x;"
+        if edits == "local-comment":
+            body = "% Compute the offset.\n    " + body
+
+    large = edits in ("replace-large", "local-large")
+    source = nested_source(name, "advanceState", 1, assignments=500 if large else 0)
+    if edits == "local-capture":
+        # the same nested expression alternates between a function call and indexing
+        source = source.replace("y = advanceState(x);", "y = x;").replace("z = v + 1;", "z = abs(v);")
+        body = body.replace("offset", "abs") + "\n    y = advanceState(1);"
     return source.replace("    function z", f"    {body}\n    function z")
+
+
+def run_local_references(ls: "MatlabLanguageServer", target: str) -> None:
+    """Time a buffer edit through the first reference result and follow a read back to its definition."""
+    package, part, name = target.split(".")
+    relative = str(Path(f"+{package}") / f"+{part}" / f"{name}.m")
+
+    with ls.open_file(relative):
+        print("ready", flush=True)
+        for revision, _ in enumerate(sys.stdin, start=1):
+            # select the local after extraction and the input after inlining
+            text = replacement_source(name, "local-references", revision)
+            lines = text.splitlines()
+            variable = "offset" if revision % 2 == 0 else "x"
+            row = 2 if variable == "offset" else 0
+            column = lines[row].index(variable)
+            read = row + 1
+            use = lines[read].index(variable)
+
+            start = perf_counter_ns()
+            ls.set_file_buffer_contents(relative, text)
+            refs = ls.request_references_with_status(relative, row, column)
+            elapsed = perf_counter_ns() - start
+
+            start = perf_counter_ns()
+            definition = ls.request_definition_with_status(relative, read, use)
+            follow = perf_counter_ns() - start
+
+            # check the actual read and definition in the changed buffer
+            assert refs.coverage.status == "complete", refs
+            assert any(loc["range"]["start"] == {"line": read, "character": use} for loc in refs.locations), refs
+            assert [loc["range"]["start"] for loc in definition.locations] == [{"line": row, "character": column}], definition
+            print(json.dumps({"references": elapsed / 1e6, "definition": follow / 1e6}))
+            print(repr([refs, definition]), flush=True)
+
+
+def run_local_followup(ls: "MatlabLanguageServer", target: str) -> None:
+    """Compare two definition requests on the same revision after a reference search."""
+    from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+
+    package, part, name = target.split(".")
+    relative = str(Path(f"+{package}") / f"+{part}" / f"{name}.m")
+    nav = ls.get_authoritative_navigation()
+    with ls.open_file(relative):
+        print("ready", flush=True)
+        for revision, _ in enumerate(sys.stdin, start=1):
+            # bind the declaration and locate its first read in the edited text
+            text = replacement_source(name, "local-followup", revision)
+            ls.set_file_buffer_contents(relative, text)
+            lines = text.splitlines()
+            variable = "offset" if revision % 2 == 0 else "x"
+            row = 2 if variable == "offset" else 0
+            declaration = NavigationPosition(line=row, character=lines[row].index(variable))
+            read = NavigationPosition(line=row + 1, character=lines[row + 1].index(variable))
+            source, _view = nav.capture_source_view(relative)
+            refs = nav.resolve_references(BoundPositionTarget(source=source, position=declaration), include_imports=True)
+            assert refs.coverage.status == "complete"
+            assert any(ref.range.to_lsp_range()["start"] == read.to_lsp_position() for ref in refs.occurrences)
+
+            # alternate the first method independently for each edit direction
+            order = ("recapture", "reuse") if revision % 4 in (1, 2) else ("reuse", "recapture")
+            samples = {}
+            results = []
+            for method in order:
+                start = perf_counter_ns()
+                snapshot = nav.capture_source_view(relative)[0] if method == "recapture" else source
+                result = nav.resolve_definition(BoundPositionTarget(source=snapshot, position=read))
+                samples[method] = (perf_counter_ns() - start) / 1e6
+                assert [d.selection_range.to_lsp_range()["start"] for d in result.declarations] == [declaration.to_lsp_position()]
+                results.append(result)
+            assert results[0] == results[1]
+            print(json.dumps(samples))
+            print(repr(results[0]), flush=True)
 
 
 def run_live_edits(ls: "MatlabLanguageServer", root: Path, names: list[str], edits: str) -> None:
@@ -180,7 +280,7 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
         path = root / f"+{package}" / f"+{part}" / f"{name}.m"
         uri = path.as_uri()
         local = f"step{step}"
-        if edits == "disk-replace":
+        if edits in ("disk-replace", "disk-local"):
             local = "advanceState"
             text = replacement_source(name, edits, 1 + step // len(names))
         elif edits in DISK_LAYOUT_EDITS:
@@ -215,7 +315,7 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
 
 def disk_function(name: str, edits: str, value: int = 1) -> str:
     """Build the indexed function for a visit or a change to its literal."""
-    if edits in REPLACEMENTS or edits == "disk-replace":
+    if edits in REPLACEMENTS or edits in ("disk-replace", "disk-local"):
         return replacement_source(name, edits, 0)
     if edits == "disk-rename" or edits in DISK_LAYOUT_EDITS:
         return formatted_source(name, edits, 1)
@@ -296,6 +396,12 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             ls.start()
             first = ls.request_symbol_query(catalog)
             assert first.coverage.status == "complete" and len(first.files) == count
+            if edits == "local-followup":
+                run_local_followup(ls, names[0])
+                return
+            if edits == "local-references":
+                run_local_references(ls, names[0])
+                return
             if edits in DISK_EDITS:
                 run_disk_changes(ls, root, names, edits)
                 return
@@ -340,6 +446,10 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
 def measurement_columns(matlab: Path | None, edits: str) -> tuple[str, ...]:
     """Select timings for the live or pre-indexed workload."""
     if matlab:
+        if edits == "local-followup":
+            return ("recapture", "reuse")
+        if edits == "local-references":
+            return ("references", "definition")
         if edits in DISK_EDITS:
             return ("changed", "crlf")
         if edits in VISIT_EDITS:
@@ -416,7 +526,12 @@ def main() -> None:
             "Grow and shrink add or remove one assignment per round. Nested-body grows the inner function. "
             "Block and loop toggle control flow. New-block adds a fresh conditional each round. "
             "Replace and disk-replace cycle arithmetic and calls. Replace-span alternates one and three assignments. "
-            "Replace-local adds and removes a local variable. "
+            "Replace-local and disk-local add and remove a local variable. Local-chain binds two variables. "
+            "Local-references measures references and definitions through the editor API. "
+            "Local-followup compares fresh and bound definition requests on the same revision. "
+            "Local-input reads a previously defined local. "
+            "Local-comment mentions the name in a comment. Local-insert keeps the next assignment. "
+            "Local-capture retains a nested use of the name. "
             "Disk-rename starts with an indexed nested function. Disk-indent changes only indentation. "
             "Format also changes blank lines and comments in an open file. Disk-format does the same on disk. "
             "Visit adds a nested function before discard. Visit-body changes only a literal. "

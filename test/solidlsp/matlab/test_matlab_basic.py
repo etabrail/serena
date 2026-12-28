@@ -127,6 +127,26 @@ class TestMatlabLanguageServerBasics:
 class TestMatlabLanguageServerReferences:
     """Test find references functionality of the MATLAB language server."""
 
+    def test_matlab_extract_and_inline_local(self, tmp_path: Path) -> None:
+        """Find the current definition and reads across unsaved extraction and inlining."""
+        path = "scaleValue.m"
+        inline = "function y = scaleValue(x)\n    y = abs(x);\nend\n"
+        extracted = inline.replace("y = abs(x);", "offset = abs(x);\n    y = offset + offset;")
+        (tmp_path / path).write_text(inline, encoding="utf-8")
+
+        with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(path):
+            # locate the original input and both reads of the extracted value
+            assert ls.request_definition(path, 1, 12)[0]["range"]["start"] == {"line": 0, "character": 24}
+            ls.set_file_buffer_contents(path, extracted)
+            reads = ls.request_references(path, 1, 4)
+            assert [loc["range"]["start"] for loc in reads] == [{"line": 2, "character": 8}, {"line": 2, "character": 17}]
+            assert ls.request_definition(path, 2, 17)[0]["range"]["start"] == {"line": 1, "character": 4}
+
+            # inline the value and check that the input read moves back to the original column
+            ls.set_file_buffer_contents(path, inline)
+            reads = ls.request_references(path, 0, 24)
+            assert [loc["range"]["start"] for loc in reads] == [{"line": 1, "character": 12}]
+
     @pytest.mark.parametrize("language_server", [LanguageServerId.MATLAB], indirect=True)
     def test_matlab_find_references_within_file(self, language_server: SolidLanguageServer) -> None:
         """Test finding references within a single MATLAB file."""
