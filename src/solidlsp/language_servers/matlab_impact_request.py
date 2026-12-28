@@ -42,21 +42,25 @@ class MatlabImpactRequest:
     def bind(cls, targets: MatlabTargets, seeds: Sequence[TestImpactSeedSpec], *, max_depth: int, max_nodes: int) -> MatlabImpactRequest:
         """Capture each file once and retain every selection in request order."""
         sources: list[SymbolSourceSnapshot] = []
-        source_ids: dict[str, int] = {}
+        source_ids_by_file: dict[str, int] = {}
+        source_ids_by_path: dict[str, int] = {}
         bound: list[_BoundSeed] = []
         for seed in seeds:
             if not isinstance(seed, TestImpactSeedSpec):
                 raise TypeError(f"Expected TestImpactSeedSpec, got {type(seed).__name__}.")
 
             # share a snapshot across file and name selections
-            path = targets.resolve(seed.relative_path)
-            file_key = MatlabSourceTable.file_key(path.uri)
-            source_id = source_ids.get(file_key)
+            source_id = source_ids_by_path.get(seed.relative_path)
             if source_id is None:
-                snapshot, _ = targets.capture(path)
-                source_id = len(sources)
-                source_ids[file_key] = source_id
-                sources.append(snapshot)
+                path = targets.resolve(seed.relative_path)
+                file_key = MatlabSourceTable.file_key(path.uri)
+                source_id = source_ids_by_file.get(file_key)
+                if source_id is None:
+                    snapshot, _ = targets.capture(path)
+                    source_id = len(sources)
+                    source_ids_by_file[file_key] = source_id
+                    sources.append(snapshot)
+                source_ids_by_path[seed.relative_path] = source_id
 
             # keep each selector with its source index
             selector = None if seed.name_path is None else MatlabSelectorParser.parse_action(seed.name_path)

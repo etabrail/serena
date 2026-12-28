@@ -637,6 +637,18 @@ def test_runtime_matlab_test_impact_function_tests_scripts_and_empty(tmp_path: p
         assert suite.test_symbol is None
         assert fn_res.suggested_command == "matlab -batch \"assertSuccess(runtests({'fnSuiteTest.m', 'test_named_script.m'}))\""
 
+        # preserve the order and identity of distinct selectors in the same source
+        selected = ls.get_authoritative_test_impact().resolve_test_impact(
+            [
+                TestImpactSeedSpec(relative_path="fnSuiteTest.m", name_path="testAlpha"),
+                TestImpactSeedSpec(relative_path="fnSuiteTest.m", name_path="setupOnce"),
+            ],
+            max_depth=4,
+            max_nodes=128,
+        )
+        assert [[root.name for root in seed.roots] for seed in selected.seed_results] == [["testAlpha"], ["setupOnce"]]
+        assert selected.seed_results[0].roots[0].source_snapshot == selected.seed_results[1].roots[0].source_snapshot
+
         # Standalone localfunctions does NOT establish a function_test suite
         standalone_res = analyzer.analyze(relative_paths=["exportFns.m"], name_paths=["testLookalike"])
         assert standalone_res.impacted_tests == ()

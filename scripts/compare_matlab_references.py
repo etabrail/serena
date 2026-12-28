@@ -1,4 +1,4 @@
-"""Compare indexed MATLAB reference requests across client and server checkouts."""
+"""Compare MATLAB reference and test-impact requests across client and server checkouts."""
 
 # SPDX-License-Identifier: MIT
 
@@ -16,22 +16,28 @@ from typing import Any, TextIO
 from unittest.mock import patch
 
 
-def make_project(root: Path, files: int, callers: int, sites: int) -> None:
-    """Write one target, its callers and the remaining unrelated functions."""
+def make_project(root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int) -> None:
+    """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
         body = "    y = callee(x);\n" * sites if 0 < i <= callers else "    y = x + 1;\n"
-        (root / f"{name}.m").write_bytes(f"function y = {name}(x)\n{body}end\n".encode())
+        source = f"function y = {name}(x)\n{body}end\n"
+        if impact and i == 0:
+            source += "".join(f"function y = helper{j}(x)\n    y = x;\nend\n" for j in range(local_seeds))
+        (root / f"{name}.m").write_bytes(source.encode())
+        if impact and 0 < i <= callers:
+            (root / f"test_{name}.m").write_bytes(f"y = {name}(1);\nassert(y == 2);\n".encode())
 
 
-def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str) -> None:
-    """Bind one named target and measure complete requests through a persistent server."""
+def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str, impact: bool, local_seeds: int) -> None:
+    """Measure complete requests through a persistent server."""
     import solidlsp
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
     from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
     from solidlsp.navigation import BoundNameTarget
     from solidlsp.settings import SolidLSPSettings
+    from solidlsp.test_impact import TestImpactSeedSpec
 
     assert Path(solidlsp.__file__).resolve().is_relative_to(Path(os.environ["PYTHONPATH"].split(os.pathsep)[0]))
     with TemporaryDirectory() as tmp:
@@ -61,7 +67,7 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str) 
                     {"uri": f.as_uri(), "source": f.read_text(encoding="utf-8"), "lifecycleState": "closed"}
                     for f in sorted(root.glob("*.m"))
                 ],
-                "pathMap": {"callee": (root / "callee.m").as_uri()},
+                "pathMap": {f.stem: f.as_uri() for f in root.glob("*.m")},
             }
             launcher = peer.write_launcher(data, fixture)
             ls = launcher.create_language_server(root)
@@ -70,10 +76,16 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str) 
             ls.start()
             if not matlab:
                 assert not launcher.stats_path.exists(), "Use the same navigation harness with recordStats support in both checkouts"
-            nav = ls.get_authoritative_navigation()
-            source, _ = nav.capture_source_view("callee.m")
-            target = BoundNameTarget(source=source, selector=nav.parse_named_selector("callee"))
-            expected = [(f"caller{i:04}", line) for i in range(1, callers + 1) for line in range(1, sites + 1)]
+            if impact:
+                provider = ls.get_authoritative_test_impact()
+                names = ["callee", *(f"helper{j}" for j in range(local_seeds))]
+                seeds = [TestImpactSeedSpec(relative_path="callee.m", name_path=name) for name in names]
+                chains = [("callee.m", f"caller{i:04}.m", f"test_caller{i:04}.m") for i in range(1, callers + 1)]
+            else:
+                nav = ls.get_authoritative_navigation()
+                source, _ = nav.capture_source_view("callee.m")
+                target = BoundNameTarget(source=source, selector=nav.parse_named_selector("callee"))
+                expected = [(f"caller{i:04}", line) for i in range(1, callers + 1) for line in range(1, sites + 1)]
             send = ls.server.send_request
             rpc_ns = 0
 
@@ -88,16 +100,32 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str) 
                 print("ready", flush=True)
                 for _request in sys.stdin:
                     start = perf_counter_ns()
-                    result = nav.resolve_references(target)
-                    total_ns = perf_counter_ns() - start
+                    if impact:
+                        report = provider.resolve_test_impact(seeds, max_depth=4, max_nodes=1024)
+                        total_ns = perf_counter_ns() - start
 
-                    # compare owners, order and coverage before returning the entire result for comparison
-                    assert result.coverage.status == "complete", result.coverage
-                    assert result.target and result.target.name == "callee"
-                    actual = [(o.owner.name if o.owner else None, o.range.start.line) for o in result.occurrences]
-                    assert actual == expected, (len(actual), actual[:3])
+                        # check every seed and every path to a runnable test
+                        assert report.outcome == "analyzed" and not report.gaps and not report.limitations, report.gaps
+                        assert not report.failed_files and not report.skipped_files
+                        assert not report.omitted_roots_count and not report.omitted_selections_count
+                        assert report.analyzed_non_test_count == len(names) + callers
+                        assert report.visited_symbol_count == len(names) + 2 * callers, report.visited_symbol_count
+                        assert [[root.name for root in item.roots] for item in report.seed_results] == [[n] for n in names]
+                        assert all(item.runnable and item.kind == "test_file" for item in report.selections)
+                        assert sorted(tuple(e.relative_path for e in item.chain) for item in report.selections) == chains
+                        representation = repr(report)
+                    else:
+                        result = nav.resolve_references(target)
+                        total_ns = perf_counter_ns() - start
+
+                        # compare owners, order and coverage before returning the entire result for comparison
+                        assert result.coverage.status == "complete", result.coverage
+                        assert result.target and result.target.name == "callee"
+                        actual = [(o.owner.name if o.owner else None, o.range.start.line) for o in result.occurrences]
+                        assert actual == expected, (len(actual), actual[:3])
+                        representation = repr(result)
                     print(json.dumps([total_ns, rpc_ns, total_ns - rpc_ns]))
-                    print(repr(result), flush=True)
+                    print(representation, flush=True)
         finally:
             ls.stop(shutdown_timeout=12)
 
@@ -105,10 +133,13 @@ def run_worker(root: Path, server: Path, callers: int, sites: int, matlab: str) 
 def compare(args: argparse.Namespace, output: TextIO) -> None:
     """Alternate persistent workers, or run live sessions one at a time in argument order."""
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["files", "callers", "sites", "round", "position", "variant", "total_ms", "rpc_ms", "client_ms"])
+    workload = {"files": args.files, "callers": args.callers, "sites": args.sites}
+    if args.impact:
+        workload["local_seeds"] = args.local_seeds
+    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms"])
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
-        make_project(root, args.files, args.callers, args.sites)
+        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds)
         groups = [[pair] for pair in args.pair] if args.matlab else [args.pair]
         reference = None
         for session, group in enumerate(groups, start=1):
@@ -126,6 +157,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         str(args.callers),
                         str(args.sites),
                         args.matlab,
+                        "impact" if args.impact else "references",
+                        str(args.local_seeds),
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -144,9 +177,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         reference = result
                         if i >= 0:
                             order = session if args.matlab else position
-                            writer.writerow(
-                                [args.files, args.callers, args.sites, i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]]
-                            )
+                            writer.writerow([*workload.values(), i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]])
                     output.flush()
                     workers.append(workers.pop(0))
             print("Compared", group, flush=True)
@@ -155,9 +186,11 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pair", action="append", nargs=3, metavar=("LABEL", "CLIENT", "SERVER"), required=True)
-    parser.add_argument("--files", type=int, default=256, help="Number of files besides the target")
+    parser.add_argument("--files", type=int, default=256, help="Number of functions besides the target, excluding tests and local seeds")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
+    parser.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
+    parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
     parser.add_argument("--output", type=Path, required=True)
@@ -168,6 +201,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        run_worker(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6])
+        run_worker(
+            Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6], sys.argv[7] == "impact", int(sys.argv[8])
+        )
     else:
         main()

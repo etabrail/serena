@@ -1,5 +1,7 @@
 # MATLAB reference request performance
 
+See [MATLAB test-impact performance](matlab_impact_performance.md) for searches across several levels of callers.
+
 A search for a function called by 256 other files took **72.8 ms**
 in the median, down from **183.7 ms**. Both versions produced the same
 target, owners, locations, source snapshots and coverage in every round.
