@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -17,6 +18,7 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, 
 from contextlib import ExitStack, contextmanager
 from copy import copy
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path, PurePath
 from time import monotonic, perf_counter, sleep
 from typing import Any, ClassVar, Literal, Self, Union, cast
@@ -2033,7 +2035,6 @@ class SolidLanguageServer(ABC):
             self.rel_path = rel_path
             self.repository_root = repository_root
             self._abs_path: str | None = None
-            self._is_file: bool | None = None
             self._rel_path_obj: Path | None = None
 
         def get_abs_path(self) -> str:
@@ -2046,20 +2047,21 @@ class SolidLanguageServer(ABC):
                 self._rel_path_obj = Path(self.rel_path)
             return self._rel_path_obj
 
+        @cached_property
+        def _mode(self) -> int | None:
+            """Read the file type once for this ignore decision."""
+            try:
+                return os.stat(self.get_abs_path()).st_mode
+            except (OSError, ValueError):
+                return None
+
         def is_file(self) -> bool:
-            if self._is_file is None:
-                abs_path = self.get_abs_path()
-                exists = os.path.exists(abs_path)
-                if exists:
-                    self._is_file = os.path.isfile(abs_path)
-                else:
-                    # assume it is a file if it has a suffix/extension
-                    rel_path_obj = self.get_rel_path_obj()
-                    self._is_file = bool(rel_path_obj.suffix)
-            return self._is_file
+            if self._mode is None:
+                return bool(self.get_rel_path_obj().suffix)
+            return stat.S_ISREG(self._mode)
 
         def is_dir(self) -> bool:
-            return os.path.isdir(self.get_abs_path())
+            return self._mode is not None and stat.S_ISDIR(self._mode)
 
         def get_rel_path(self) -> str:
             return self.rel_path

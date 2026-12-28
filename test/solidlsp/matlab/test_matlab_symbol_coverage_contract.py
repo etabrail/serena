@@ -17,6 +17,7 @@ import pytest
 
 from serena.repl.api.lsp_api import LspApi, LspSymbolCollection
 from solidlsp.language_servers.matlab_language_server import MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabLanguageServer
+from solidlsp.ls import SymbolQuery, SymbolQueryAllSelector
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_utils import PathUtils
 from solidlsp.settings import SolidLSPSettings
@@ -148,6 +149,55 @@ def test_runtime_matlab_symbol_coverage(tmp_path: Path, failed: tuple[str, ...],
         assert rendered.count(f"{label}=") == int(total > 0)
         if total:
             assert f"{label}={total}" in rendered
+
+
+def test_matlab_workspace_preserves_file_and_exclusion_order(tmp_path: Path) -> None:
+    """Keep wire order across mixed results and apply project ignore rules."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    (tmp_path / "index.js").touch()
+    ls = MatlabLanguageServer(
+        LanguageServerConfig(ls_id=LanguageServerId.MATLAB, ignored_paths=["skip*.m"]),
+        str(root),
+        SolidLSPSettings(
+            solidlsp_dir=str(tmp_path / "solidlsp"),
+            project_data_path=str(tmp_path / "data"),
+            ls_specific_settings={LanguageServerId.MATLAB: {"server_script": str(tmp_path / "index.js"), "matlab_path": str(tmp_path)}},
+        ),
+    )
+    ls.server_started = True
+    ls._protocol_session = ls._MatlabAnalysisProtocolSession(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=True)
+    ls.server = Mock()
+
+    # interleave ignored and admitted files in reverse lexical order
+    span = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}
+    files: list[dict[str, Any]] = []
+    for i in reversed(range(67)):
+        name = f"skip{i}" if i % 3 == 0 else f"keep{i}"
+        path = root / f"{name}.m"
+        path.write_text("%% Section", encoding="utf-8")
+        revision = {"uri": path.as_uri(), "lifecycleState": "open", "openVersion": 1, "textUtf8Sha256": "a" * 64}
+        symbol = {"name": name, "namePath": name, "id": name, "kind": 2, "containerName": "", "range": span, "selectionRange": span}
+        files.append({"revision": revision, "symbols": [symbol]})
+    ids = [file["symbols"][0]["id"] for file in files]
+    ls.server.send_request.return_value = {
+        "outcome": "analyzed",
+        "scopeKind": "workspace",
+        "view": "logical",
+        "matchedRootIds": ids,
+        "files": files,
+        "failedFiles": [],
+        "skippedFiles": [],
+        "limitations": [],
+    }
+
+    result = ls.request_symbol_query(SymbolQuery(scope_kind="workspace", selector=SymbolQueryAllSelector()))
+    expected = [name for name in ids if name.startswith("keep")]
+    assert result.matched_root_ids == expected
+    assert [file.snapshot.relative_path for file in result.files] == [f"{name}.m" for name in expected]
+    assert [(drop.path, drop.reason) for drop in result.coverage.dropped_locations] == [
+        (f"{name}.m", "ignored_path") for name in ids if name.startswith("skip")
+    ]
 
 
 def test_runtime_matlab_non_m_file_query_unsupported(tmp_path: Path) -> None:

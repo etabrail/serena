@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Collection, Iterable, KeysView
+from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote, urlsplit
 
@@ -26,6 +28,15 @@ if TYPE_CHECKING:
     from solidlsp.ls import SymbolQueryFile
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceRecord:
+    """The lexical path and revision supplied for one file in a response."""
+
+    path: str
+    authority: str
+    evidence: SymbolSourceEvidence
+
+
 class MatlabSourceTable:
     """Bind the source records of one response to unique admitted files."""
 
@@ -35,22 +46,34 @@ class MatlabSourceTable:
     @staticmethod
     def file_key(uri: str) -> str:
         """Return a lexical file identity without opening or resolving the path."""
-        return os.path.normcase(os.path.normpath(PathUtils.uri_to_path(uri)))
+        return MatlabSourceTable._path_key(PathUtils.uri_to_path(uri))
+
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return os.path.normcase(os.path.normpath(path))
 
     @classmethod
     def checked_file_key(cls, uri: str) -> str:
         """Reject paths that can change file identity during URI decoding."""
+        cls._checked_authority(uri)
+        return cls.file_key(uri)
+
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def _checked_authority(uri: str) -> str:
+        """Validate the URI and return its normalized authority."""
         if not uri.lower().startswith("file://"):
             raise ValueError("expected a file:// URI")
         if re.search(r"[\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})|%2[fF]", uri):
             raise ValueError("invalid character, escape or encoded separator in file URI")
-        path = urlsplit(uri).path
+        parsed = urlsplit(uri)
+        path = parsed.path
         if not path.startswith("/") or path == "/" or path.startswith("//") or "?" in uri or "#" in uri:
             raise ValueError("expected an absolute file URI without a query or fragment")
         decoded = unquote(uri, errors="strict")
         if "\\" in decoded or re.search(r"[\x00-\x1f\x7f]", decoded) or ".." in decoded.split("/"):
             raise ValueError("invalid file URI path")
-        return cls.file_key(uri)
+        return parsed.netloc.lower()
 
     @classmethod
     def validate_files(cls, files: Iterable[SymbolQueryFile]) -> None:
@@ -94,6 +117,10 @@ class MatlabSourceTable:
         """Exact wire identities for coverage checks before project filtering."""
         return self._records.keys()
 
+    def record(self, uri: str) -> _SourceRecord:
+        """Return the decoded source before project admission."""
+        return self._records[uri]
+
     @staticmethod
     def _local_key(absolute_path: str) -> str:
         """Resolve workspace aliases only for paths admitted by the project."""
@@ -101,7 +128,7 @@ class MatlabSourceTable:
 
     def admit(self, uri: str, absolute_path: str, relative_path: str, *, resolved_path: str | None = None) -> SymbolSourceSnapshot:
         """Bind a record to the file resolved during project admission."""
-        evidence = self._records[uri]
+        evidence = self._records[uri].evidence
         key = self._local_key(absolute_path) if resolved_path is None else os.path.normcase(resolved_path)
         if key in self._admitted_keys:
             raise SolidLSPException(f"Invalid {self._method} response: duplicate source for one workspace file.")
@@ -128,13 +155,13 @@ class MatlabSourceTable:
         raw_sources: object,
         method: str,
         submitted: tuple[SymbolSourceSnapshot, ...],
-    ) -> dict[str, SymbolSourceEvidence]:
+    ) -> dict[str, _SourceRecord]:
         """Check record shape, unique file identities and all submitted revisions."""
         if not isinstance(raw_sources, list):
             raise SolidLSPException(f"Invalid {method} response: 'sources' must be a list.")
 
         requested_by_key = {cls.file_key(s.uri): s for s in submitted}
-        parsed: dict[str, SymbolSourceEvidence] = {}
+        parsed: dict[str, _SourceRecord] = {}
         seen: set[str] = set()
         for idx, raw in enumerate(raw_sources):
             try:
@@ -144,7 +171,9 @@ class MatlabSourceTable:
                 uri = item.get("uri")
                 if not isinstance(uri, str):
                     raise ValueError("expected a file:// URI")
-                key = cls.checked_file_key(uri)
+                authority = cls._checked_authority(uri)
+                path = PathUtils.uri_to_path(uri)
+                key = cls._path_key(path)
                 if key in seen:
                     raise ValueError(f"duplicate source record for URI {uri!r}")
                 seen.add(key)
@@ -152,7 +181,7 @@ class MatlabSourceTable:
                 expected = requested_by_key.get(key)
                 if expected is not None and evidence != expected.evidence:
                     raise ValueError("source evidence does not match the submitted revision")
-                parsed[uri] = evidence
+                parsed[uri] = _SourceRecord(path, authority, evidence)
             except (ValueError, OSError) as exc:
                 raise SolidLSPException(f"Invalid {method} response: sources[{idx}]: {exc}") from exc
         return parsed

@@ -114,6 +114,18 @@ def test_existing_path_under_ignored_dirname_is_ignored(tmp_path: Path) -> None:
     assert ls.is_ignored_path("generated/app.py") is True
 
 
+def test_directory_only_rule_tracks_the_current_file_type(tmp_path: Path) -> None:
+    """Apply a directory rule only while the path names a directory."""
+    ls = _IgnoredPathServer(tmp_path, LanguageServerId.PYTHON, ignore_lines=("sample.py/",))
+    target = tmp_path / "sample.py"
+    assert not ls.is_ignored_path(target.name)
+    target.mkdir()
+    assert ls.is_ignored_path(target.name)
+    target.rmdir()
+    target.touch()
+    assert not ls.is_ignored_path(target.name)
+
+
 def test_existing_source_file_is_not_ignored(tmp_path: Path) -> None:
     ls = _IgnoredPathServer(tmp_path, LanguageServerId.PYTHON)
     src = tmp_path / "pkg" / "mod.py"

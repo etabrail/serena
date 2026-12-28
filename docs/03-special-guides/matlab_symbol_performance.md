@@ -1,5 +1,7 @@
 # MATLAB workspace symbol performance
 
+See the [follow-up on file changes and large responses](matlab_symbol_trials.md).
+
 See [MATLAB startup, parsing and the first workspace index](matlab_startup_performance.md) for measurements from a fresh process.
 
 Returning all 512 qualified functions took a median of 127.881 ms, down
