@@ -4,7 +4,11 @@
 
 from __future__ import annotations
 
+import os
+import stat
+from collections.abc import Callable
 from functools import cache
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from solidlsp.language_servers.matlab_external_targets import MatlabExternalTargets
@@ -35,14 +39,18 @@ class MatlabNavigationAdmission:
         authorities = language_server._get_configured_unc_authorities()
         resolve_folder = cache(ResolvedWorkspacePath.resolve_folder)
 
+        nearby = self._resolve_siblings(language_server, files, resolve_folder)
+
         def resolve(uri: str) -> ResolvedWorkspacePath | DroppedLocationReason:
             record = files.sources.record(uri)
             if record.authority and record.authority != "localhost" and record.authority not in authorities:
                 return "outside_repository"
+            if record.path in nearby:
+                return nearby[record.path]
             return language_server._resolve_workspace_path(record.path, require_exists=True, resolve_folder=resolve_folder)
 
         # apply project rules and bind each admitted target in wire order
-        paths = files.sources.resolve_paths(resolve, parallel_threshold=128)
+        paths = files.sources.resolve_paths(resolve, parallel_threshold=128 + len(nearby))
         for uri, path in zip(files.sources.uris, paths, strict=True):
             if isinstance(path, str):
                 self.rejected[uri] = path
@@ -54,6 +62,50 @@ class MatlabNavigationAdmission:
                 self.rejected[uri] = reason or "outside_repository"
             if required_role is not None:
                 self._require_uri(uri, required_role)
+
+    @staticmethod
+    def _resolve_siblings(
+        language_server: MatlabLanguageServer, files: MatlabNavigationFiles, resolve_folder: Callable[[str], str]
+    ) -> dict[str, ResolvedWorkspacePath]:
+        """Resolve ordinary sibling files from one Windows directory listing per response."""
+        min_siblings = 16
+        if os.name != "nt" or len(files.sources.uris) < min_siblings or not language_server.config.is_project_trusted:
+            return {}
+
+        # group local paths before any filesystem access
+        groups: dict[str, set[str]] = {}
+        for uri in files.sources.uris:
+            record = files.sources.record(uri)
+            if record.authority or record.path.startswith("\\\\"):
+                continue
+            parent, name = os.path.split(record.path)
+            groups.setdefault(parent, set()).add(name)
+
+        # check the parent first and leave reparse points and alternate spellings to the individual resolver
+        paths: dict[str, ResolvedWorkspacePath] = {}
+        for parent, names in groups.items():
+            if len(names) < min_siblings:
+                continue
+            directory = language_server._resolve_workspace_path(parent, require_exists=True, resolve_folder=resolve_folder)
+            if isinstance(directory, str):
+                continue
+            try:
+                with os.scandir(directory.absolute_path) as entries:
+                    # bound directory work in proportion to the number of requested files
+                    for entry in islice(entries, 32 * len(names)):
+                        if entry.name not in names or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        resolved = os.path.join(directory.resolved_path, entry.name)
+                        paths[entry.path] = ResolvedWorkspacePath(entry.path, directory.folder, resolved, entry)
+                        names.remove(entry.name)
+                        if not names:
+                            break
+            except OSError:
+                # a directory can permit access to individual files without listing permission
+                continue
+        return paths
 
     def _require_uri(self, uri: str, role: str) -> None:
         if uri in self.rejected:

@@ -17,6 +17,11 @@ from typing import Any, TextIO
 from unittest.mock import patch
 
 
+def caller_indices(callers: int, spread_over: int) -> list[int]:
+    """Place sparse matches across the directory or at the start."""
+    return [i * (spread_over or callers) // callers for i in range(1, callers + 1)]
+
+
 def make_project(
     root: Path,
     files: int,
@@ -27,22 +32,24 @@ def make_project(
     indirect: bool,
     vary_columns: bool,
     alternate: bool = False,
+    spread: bool = False,
 ) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
+    selected = set(caller_indices(callers, files if spread else 0))
     if alternate:
         (root / "second.m").write_bytes(b"function y = second(x)\n    y = x + 2;\nend\n")
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
         indent = " " * (i + 3 if vary_columns else 4)
-        body = f"{indent}y = callee(x);\n" * sites if 0 < i <= callers else "    y = x + 1;\n"
-        if alternate and 0 < i <= callers:
+        body = f"{indent}y = callee(x);\n" * sites if i in selected else "    y = x + 1;\n"
+        if alternate and i in selected:
             body += f"{indent}y = second(x);\n" * sites
         source = f"function y = {name}(x)\n{body}end\n"
         if impact and i == 0:
             source += "".join(f"function y = helper{j}(x)\n    y = x;\nend\n" for j in range(local_seeds))
         (root / f"{name}.m").write_bytes(source.encode())
-        if impact and 0 < i <= callers:
+        if impact and i in selected:
             call = f"feval('{name}', 1)" if indirect else f"{name}(1)"
             (root / f"test_{name}.m").write_bytes(f"y = {call};\nassert(y == 2);\n".encode())
 
@@ -59,6 +66,7 @@ def run_worker(
     vary_columns: bool,
     trace_gc: bool,
     alternate: bool,
+    spread_over: int = 0,
 ) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
@@ -120,7 +128,7 @@ def run_worker(
                 provider = ls.get_authoritative_test_impact()
                 names = ["callee", *(f"helper{j}" for j in range(local_seeds))]
                 seeds = [TestImpactSeedSpec(relative_path="callee.m", name_path=name) for name in names]
-                chains = [("callee.m", f"caller{i:04}.m", f"test_caller{i:04}.m") for i in range(1, callers + 1)]
+                chains = [("callee.m", f"caller{i:04}.m", f"test_caller{i:04}.m") for i in caller_indices(callers, spread_over)]
             else:
                 nav = ls.get_authoritative_navigation()
                 queries = []
@@ -129,7 +137,7 @@ def run_worker(
                     target = BoundNameTarget(source=source, selector=nav.parse_named_selector(name))
                     expected = [
                         (f"caller{i:04}", offset * sites + line, i + 7 if vary_columns else 8)
-                        for i in range(1, callers + 1)
+                        for i in caller_indices(callers, spread_over)
                         for line in range(1, sites + 1)
                     ]
                     queries.append((name, target, expected))
@@ -197,6 +205,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     if args.impact:
         workload["local_seeds"] = args.local_seeds
         workload["indirect"] = int(args.indirect)
+    if args.spread:
+        workload["spread"] = 1
     if args.alternate:
         workload["alternate"] = 1
     workload["vary_columns"] = int(args.vary_columns)
@@ -206,7 +216,16 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
         make_project(
-            root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect, args.vary_columns, args.alternate
+            root,
+            args.files,
+            args.callers,
+            args.sites,
+            args.impact,
+            args.local_seeds,
+            args.indirect,
+            args.vary_columns,
+            args.alternate,
+            args.spread,
         )
         separate_sessions = args.matlab and not args.interleave_live
         groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
@@ -232,6 +251,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "vary" if args.vary_columns else "fixed",
                         "gc" if args.trace_gc else "plain",
                         "alternate" if args.alternate else "repeat",
+                        str(args.files if args.spread else 0),
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -262,6 +282,7 @@ def main() -> None:
     parser.add_argument("--files", type=int, default=256, help="Number of functions besides the target, excluding tests and local seeds")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
+    parser.add_argument("--spread", action="store_true", help="Space caller names evenly across the directory")
     parser.add_argument("--vary-columns", action="store_true", help="Indent each caller differently to give every call a unique range")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
@@ -293,6 +314,7 @@ if __name__ == "__main__":
             sys.argv[10] == "vary",
             sys.argv[11] == "gc",
             sys.argv[12] == "alternate",
+            int(sys.argv[13]),
         )
     else:
         main()

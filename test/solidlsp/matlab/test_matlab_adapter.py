@@ -1995,6 +1995,49 @@ def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_
             nav.resolve_references(bound)
 
 
+def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: pathlib.Path) -> None:
+    """Keep wire order and apply file-level ignores and existence checks on each query."""
+    import pathspec
+
+    ls, server, root = _setup_refs_with_status_server(tmp_path, ignored_paths=["group/caller3.m"])
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    del cast(Any, ls).is_ignored_path
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    group = root / "group"
+    group.mkdir()
+    callers = [group / f"caller{i}.m" for i in reversed(range(20))]
+    files = [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("target", target, "foo")], "sites": []}]
+    for caller in callers:
+        caller.write_bytes(b"foo();\n")
+        files.append(
+            {
+                "revision": _v6_closed_source(caller),
+                "entities": [_v6_symbol_entity(caller.stem, caller, caller.stem)],
+                "sites": [_reference_site(caller.stem)],
+            }
+        )
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "target",
+        "symbolScope": "workspace",
+        "files": files,
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    first = ls.request_references_with_status("foo.m", 0, 9)
+    expected = [p.name for p in callers if p.name != "caller3.m"]
+    assert [os.path.basename(loc["relativePath"]) for loc in first.locations] == expected
+    assert [item.reason for item in first.coverage.dropped_locations] == ["ignored_path"]
+
+    callers[0].unlink()
+    second = ls.request_references_with_status("foo.m", 0, 9)
+    assert [os.path.basename(loc["relativePath"]) for loc in second.locations] == expected[1:]
+    assert sorted(item.reason for item in second.coverage.dropped_locations) == ["ignored_path", "nonexistent_path"]
+
+
 def test_matlab_reference_runs_follow_edits_and_admission(tmp_path: pathlib.Path) -> None:
     """Keep each owner and source current across repeated requests and changes in project access."""
     ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=True)

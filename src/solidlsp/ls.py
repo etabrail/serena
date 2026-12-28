@@ -190,6 +190,7 @@ class ResolvedWorkspacePath:
     absolute_path: str
     folder: str
     resolved_path: str
+    entry: os.DirEntry[str] | None = dataclasses.field(default=None, compare=False, repr=False)
 
     @staticmethod
     def resolve_folder(folder: str) -> str:
@@ -3717,13 +3718,17 @@ class SolidLanguageServer(ABC):
             return True
         return self._is_ignored_relative_path(ws_rel_path, effective_root, ignore_unsupported_files)
 
-    def _is_ignored_relative_path(self, ws_rel_path: str, effective_root: str, ignore_unsupported_files: bool) -> bool:
+    def _is_ignored_relative_path(
+        self, ws_rel_path: str, effective_root: str, ignore_unsupported_files: bool, entry: os.DirEntry[str] | None = None
+    ) -> bool:
         """Apply ignore rules in the selected workspace folder."""
         if ws_rel_path == ".":
             return False
         if "is_ignored_path" in self.__dict__:
             return bool(self.is_ignored_path(ws_rel_path))
-        return bool(self.is_ignored_path(ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files))
+        return bool(
+            self.is_ignored_path(ws_rel_path, root_path=effective_root, ignore_unsupported_files=ignore_unsupported_files, dir_entry=entry)
+        )
 
     def _normalize_workspace_abs_path(
         self,
@@ -3809,7 +3814,7 @@ class SolidLanguageServer(ABC):
         prefix = os.path.join(self.repository_root_path, "")
         if matched_abs.startswith(prefix) and len(matched_abs) > len(prefix):
             relative = matched_abs[len(prefix) :]
-            if skip_ignored and self._is_ignored_relative_path(relative, self.repository_root_path, ignore_unsupported_files):
+            if skip_ignored and self._is_ignored_relative_path(relative, self.repository_root_path, ignore_unsupported_files, path.entry):
                 return None, None, "ignored_path"
             return matched_abs, relative, None
 

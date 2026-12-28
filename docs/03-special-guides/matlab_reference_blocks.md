@@ -1,5 +1,7 @@
 # MATLAB reference latency across repeated and alternating queries
 
+See the [follow-up on sparse references and test impact](matlab_sparse_impact.md).
+
 A warm search for 5,120 distinct calls took **39.422 ms** at the
 median with the new pair and **46.379 ms** with the prior pair.
 That is a **15.0% reduction** across eight separate MATLAB R2026b
