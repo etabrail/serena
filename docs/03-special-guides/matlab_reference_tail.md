@@ -1,5 +1,7 @@
 # MATLAB reference latency at 5,120 distinct sites
 
+See [the follow-up study](matlab_reference_blocks.md) for repeated and alternating targets.
+
 With MATLAB R2026b, the paired change cut **p95 by 56.6%** and
 **median time by 50.7%** for a repeated reference query. Each of
 80 functions called the same target on 64 lines. We varied the call

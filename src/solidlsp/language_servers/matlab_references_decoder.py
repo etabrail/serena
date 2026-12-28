@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, get_args
 
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths, MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_admission import MatlabNavigationAdmission
 from solidlsp.language_servers.matlab_navigation_analysis import MatlabNavigationAnalysis
-from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, MatlabUnresolvedOwner, proto_err
+from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, MatlabReferenceRun, MatlabUnresolvedOwner, proto_err
 from solidlsp.navigation import (
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
@@ -20,6 +21,7 @@ from solidlsp.navigation import (
     ReferenceOwnerIssue,
     ReferenceSymbolScope,
 )
+from solidlsp.symbol_source import SymbolSourceSnapshot
 
 if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
@@ -28,9 +30,22 @@ if TYPE_CHECKING:
 _VALID_SYMBOL_SCOPES = frozenset(get_args(ReferenceSymbolScope))
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundRun:
+    """One block of immutable references from the preceding response."""
+
+    run: MatlabReferenceRun
+    occurrences: tuple[AuthoritativeReferenceOccurrence, ...]
+
+    def matches(self, run: MatlabReferenceRun, snapshot: SymbolSourceSnapshot, owner: NavigationEntity | None) -> bool:
+        first = self.occurrences[0]
+        return self.run == run and first.source_snapshot == snapshot and first.owner == owner
+
+
 class MatlabReferencesResponseDecoder:
     """Bind MATLAB references to their source owners and report coverage."""
 
+    _MAX_RETAINED_RUNS: ClassVar[int] = 256
     METHOD: ClassVar[str] = MatlabNavigationAnalysis.METHOD_REFERENCES
     _OWNER_ISSUE_REASONS: ClassVar[dict[ReferenceOwnerIssue, str]] = {
         "source_unavailable": "Committed source or AST was unavailable for physical owner attribution.",
@@ -44,6 +59,29 @@ class MatlabReferencesResponseDecoder:
 
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
+        self._previous: list[_BoundRun] = []
+
+    @staticmethod
+    def _bind_run(
+        run: MatlabReferenceRun, snapshot: SymbolSourceSnapshot, owner: NavigationEntity | None
+    ) -> tuple[AuthoritativeReferenceOccurrence, ...]:
+        """Bind a block of ranges to the admitted revision and its physical owner."""
+        issue = run.owner.issue if isinstance(run.owner, MatlabUnresolvedOwner) else None
+        reason = MatlabReferencesResponseDecoder._OWNER_ISSUE_REASONS[issue] if issue else None
+        return tuple(
+            AuthoritativeReferenceOccurrence(
+                uri=snapshot.uri,
+                relative_path=snapshot.relative_path,
+                absolute_path=snapshot.absolute_path,
+                range=span,
+                role=run.role,
+                source_snapshot=snapshot,
+                owner=owner,
+                unresolved_owner_issue=issue,
+                unresolved_owner_reason=reason,
+            )
+            for span in run.ranges
+        )
 
     def decode(
         self,
@@ -73,17 +111,17 @@ class MatlabReferencesResponseDecoder:
 
         referenced_ids: set[str] = {target_entity_id} if target_entity_id is not None else set()
         for idx, group in enumerate(files.groups):
-            if not group.sites and group.uri != (files.entity_uri(target_entity_id) if target_entity_id is not None else None):
+            if not group.runs and group.uri != (files.entity_uri(target_entity_id) if target_entity_id is not None else None):
                 raise proto_err(method, f"files[{idx}] has no sites and does not contain the target.")
-            if group.sites and analysis.unsupported_reason is not None:
+            if group.runs and analysis.unsupported_reason is not None:
                 raise proto_err(method, "unsupported outcome forbids reference sites.")
-            referenced_ids.update(site.owner for site in group.sites if isinstance(site.owner, str))
+            referenced_ids.update(run.owner for run in group.runs if isinstance(run.owner, str))
         files.require_exact_coverage(referenced_ids)
 
         coverage_causes = analysis.causes(
             {
                 "unresolved_candidates": bool(unresolved_candidates),
-                "unresolved_owners": any(isinstance(site.owner, MatlabUnresolvedOwner) for group in files.groups for site in group.sites),
+                "unresolved_owners": any(isinstance(run.owner, MatlabUnresolvedOwner) for group in files.groups for run in group.runs),
             }
         )
 
@@ -102,36 +140,32 @@ class MatlabReferencesResponseDecoder:
         paths = MatlabEvidencePaths(self._ls, snapshots=admission.snapshots, rejected=admission.rejected)
         candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved_candidates)
 
-        # share verified text and owner bodies within each admitted revision
+        # compare only admitted blocks, in response order
+        previous = self._previous
+        retained: list[_BoundRun] = []
         for group in files.groups:
             snapshot = admission.snapshots.get(group.uri)
             if snapshot is None:
-                dropped_locations.extend(DroppedReferenceLocation(uri="", reason=admission.rejected[group.uri]) for _ in group.sites)
+                dropped_locations.extend(
+                    DroppedReferenceLocation(uri="", reason=admission.rejected[group.uri]) for run in group.runs for _ in run.ranges
+                )
                 continue
 
-            for site in group.sites:
-                owner: NavigationEntity | None = None
-                unresolved_issue: ReferenceOwnerIssue | None = None
-                unresolved_reason: str | None = None
-                if isinstance(site.owner, str):
-                    owner = admission.entity(site.owner, include_body=include_body)
-                else:
-                    unresolved_issue = site.owner.issue
-                    unresolved_reason = self._OWNER_ISSUE_REASONS[site.owner.issue]
-                occurrences_out.append(
-                    AuthoritativeReferenceOccurrence(
-                        uri=group.uri,
-                        relative_path=snapshot.relative_path,
-                        absolute_path=snapshot.absolute_path,
-                        range=site.range,
-                        role=site.role,
-                        source_snapshot=snapshot,
-                        owner=owner,
-                        unresolved_owner_issue=unresolved_issue,
-                        unresolved_owner_reason=unresolved_reason,
-                    )
-                )
+            for run in group.runs:
+                owner = admission.entity(run.owner, include_body=include_body) if isinstance(run.owner, str) else None
+                if include_body or len(run.ranges) == 1 or len(retained) == self._MAX_RETAINED_RUNS:
+                    occurrences_out.extend(self._bind_run(run, snapshot, owner))
+                    continue
 
+                index = len(retained)
+                if index < len(previous) and previous[index].matches(run, snapshot, owner):
+                    block = previous[index]
+                else:
+                    block = _BoundRun(run, self._bind_run(run, snapshot, owner))
+                retained.append(block)
+                occurrences_out.extend(block.occurrences)
+
+        self._previous = retained
         coverage = ReferenceCoverage(
             status="unsupported" if analysis.unsupported_reason is not None else "complete",
             symbol_scope=symbol_scope,

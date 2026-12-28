@@ -41,6 +41,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
     def __init__(self, language_server: MatlabLanguageServer) -> None:
         self._ls = language_server
         self._targets = MatlabTargets(language_server)
+        self._references = MatlabReferencesResponseDecoder(language_server)
 
     def validate_source_path(self, relative_file_path: str, source: SymbolSourceSnapshot | None = None) -> None:
         self._targets.validate_source_path(relative_file_path, source)
@@ -87,7 +88,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
         raw_response = self._targets.request(
             self.METHOD_REFERENCES, target, includeDeclaration=include_declaration, includeImports=include_imports
         )
-        return MatlabReferencesResponseDecoder(self._ls).decode(
+        return self._references.decode(
             raw_response, submitted_target=target, include_body=include_body, reference_runs=session.reference_runs
         )
 

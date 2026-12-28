@@ -124,21 +124,21 @@ class MatlabUnresolvedOwner:
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
-class MatlabReferenceSite:
-    """One reference within a file group, with an owner entity ID or an unresolved owner."""
+class MatlabReferenceRun:
+    """Consecutive ranges with one role and one physical owner or unresolved issue."""
 
-    range: NavigationRange
+    ranges: tuple[NavigationRange, ...]
     role: ReferenceRole
     owner: str | MatlabUnresolvedOwner
 
 
 @dataclass(frozen=True, kw_only=True)
 class MatlabNavigationFileGroup:
-    """One canonical file revision and the local entities/sites retained for it."""
+    """One canonical file revision and the local entities and reference runs retained for it."""
 
     uri: str
     entities: tuple[MatlabNavigationEntity, ...]
-    sites: tuple[MatlabReferenceSite, ...]
+    runs: tuple[MatlabReferenceRun, ...]
 
 
 class MatlabNavigationFiles:
@@ -182,32 +182,33 @@ class MatlabNavigationFiles:
             entities = tuple(
                 self._parse_entity(raw_ent, method, f"files[{idx}].entities[{eidx}]") for eidx, raw_ent in enumerate(raw_group["entities"])
             )
-            sites: tuple[MatlabReferenceSite, ...] = ()
+            runs: tuple[MatlabReferenceRun, ...] = ()
             if reference_format:
-                sites = tuple(self._parse_reference_sites(raw_group[reference_format], reference_format, method, idx))
-                if not entities and not sites:
+                runs = tuple(self._parse_reference_runs(raw_group[reference_format], reference_format, method, idx))
+                if not entities and not runs:
                     raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
             elif not entities:
                 raise proto_err(method, f"files[{idx}].entities must not be empty.")
-            if sites:
+            if runs:
                 seen_ranges: set[tuple[int, int, int, int]] = set()
-                for sidx, site in enumerate(sites):
-                    range_key = (site.range.start.line, site.range.start.character, site.range.end.line, site.range.end.character)
-                    if range_key in seen_ranges:
-                        raise proto_err(method, f"duplicate reference range in files[{idx}] at site {sidx}.")
-                    seen_ranges.add(range_key)
+                for run in runs:
+                    for span in run.ranges:
+                        range_key = (span.start.line, span.start.character, span.end.line, span.end.character)
+                        if range_key in seen_ranges:
+                            raise proto_err(method, f"duplicate reference range in files[{idx}] at site {len(seen_ranges)}.")
+                        seen_ranges.add(range_key)
 
             for entity in entities:
                 if entity.id in self._entities_by_id:
                     raise proto_err(method, f"duplicate entity id {entity.id!r}.")
                 self._entities_by_id[entity.id] = entity
                 self._group_uri_by_entity_id[entity.id] = uri
-            if sites:
+            if runs:
                 group_entity_ids = {entity.id for entity in entities}
-                for site in sites:
-                    if isinstance(site.owner, str) and site.owner not in group_entity_ids:
-                        raise proto_err(method, f"reference owner {site.owner!r} must identify an entity in the same file group.")
-            groups.append(MatlabNavigationFileGroup(uri=uri, entities=entities, sites=sites))
+                for run in runs:
+                    if isinstance(run.owner, str) and run.owner not in group_entity_ids:
+                        raise proto_err(method, f"reference owner {run.owner!r} must identify an entity in the same file group.")
+            groups.append(MatlabNavigationFileGroup(uri=uri, entities=entities, runs=runs))
         self._groups = tuple(groups)
 
     @property
@@ -315,10 +316,10 @@ class MatlabNavigationFiles:
         )
 
     @classmethod
-    def _parse_reference_sites(
+    def _parse_reference_runs(
         cls, records: list[object], reference_format: Literal["sites", "runs"], method: str, file_index: int
-    ) -> Iterator[MatlabReferenceSite]:
-        """Expand each reference record in wire order within its file revision."""
+    ) -> Iterator[MatlabReferenceRun]:
+        """Keep ranges in wire order and bind each owner within its file revision."""
         resolved, unresolved = _REFERENCE_KEYS[reference_format]
         for index, raw in enumerate(records):
             context = f"files[{file_index}].{reference_format}[{index}]"
@@ -344,8 +345,8 @@ class MatlabNavigationFiles:
 
             # read one LSP range or a run of UTF-16 coordinate quadruples
             if reference_format == "sites":
-                yield MatlabReferenceSite(
-                    range=parse_range(item["span"], method, f"{context}.span"), role=cast(ReferenceRole, role), owner=owner
+                yield MatlabReferenceRun(
+                    ranges=(parse_range(item["span"], method, f"{context}.span"),), role=cast(ReferenceRole, role), owner=owner
                 )
                 continue
             spans = item["spans"]
@@ -354,22 +355,19 @@ class MatlabNavigationFiles:
             size = cls._COORDINATES_PER_BLOCK
             try:
                 for i in range(0, len(spans), size):
-                    yield from cls._expand_run(tuple(spans[i : i + size]), cast(ReferenceRole, role), owner)
+                    ranges = cls._expand_ranges(tuple(spans[i : i + size]))
+                    yield MatlabReferenceRun(ranges=ranges, role=cast(ReferenceRole, role), owner=owner)
             except ValueError as exc:
                 raise proto_err(method, f"invalid range in {context}: {exc}") from exc
 
     @staticmethod
     @lru_cache(maxsize=256)
-    def _expand_run(spans: tuple[int, ...], role: ReferenceRole, owner: str | MatlabUnresolvedOwner) -> tuple[MatlabReferenceSite, ...]:
-        """Share immutable sites without retaining source text, file revisions or owner entities."""
+    def _expand_ranges(spans: tuple[int, ...]) -> tuple[NavigationRange, ...]:
+        """Share immutable coordinates across files without retaining response metadata."""
         return tuple(
-            MatlabReferenceSite(
-                range=NavigationRange(
-                    start=NavigationPosition(line=spans[i], character=spans[i + 1]),
-                    end=NavigationPosition(line=spans[i + 2], character=spans[i + 3]),
-                ),
-                role=role,
-                owner=owner,
+            NavigationRange(
+                start=NavigationPosition(line=spans[i], character=spans[i + 1]),
+                end=NavigationPosition(line=spans[i + 2], character=spans[i + 3]),
             )
             for i in range(0, len(spans), 4)
         )

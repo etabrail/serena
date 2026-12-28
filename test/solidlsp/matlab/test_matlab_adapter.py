@@ -1995,6 +1995,58 @@ def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_
             nav.resolve_references(bound)
 
 
+def test_matlab_reference_runs_follow_edits_and_admission(tmp_path: pathlib.Path) -> None:
+    """Keep each owner and source current across repeated requests and changes in project access."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=True)
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    nav = ls.get_authoritative_navigation()
+    bound = nav.bind_name_target("foo.m", "/foo")
+    caller = root / "caller.m"
+    calls = "foo();\n" * 66
+    spans = [n for line in range(1, 67) for n in (line, 0, line, 3)]
+    run = {"spans": spans, "role": "identifier", "ownerId": "e1"}
+    entity = _v6_symbol_entity(
+        "e1",
+        caller,
+        "caller",
+        rng={"start": {"line": 0, "character": 0}, "end": {"line": 67, "character": 3}},
+        sel_rng={"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 15}},
+    )
+    group: dict[str, Any] = {"entities": [entity], "runs": [run]}
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "files": [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("e0", target, "foo")], "runs": []}, group],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+
+    # change the file without moving any calls or changing the owner ID
+    for version in (1, 1, 2):
+        body = f"function caller() % {version}\n{calls}end"
+        caller.write_text(body, encoding="utf-8")
+        group["revision"] = _v6_closed_source(caller)
+        result = nav.resolve_references(bound)
+        assert [site.range.start.line for site in result.occurrences] == list(range(1, 67))
+        source, _ = nav.capture_source_view("caller.m")
+        assert all(site.source_snapshot == source and site.owner and site.owner.source_snapshot == source for site in result.occurrences)
+
+    # bind bodies separately and apply project rules on every request
+    with_body = nav.resolve_references(bound, include_body=True)
+    assert all(site.owner and site.owner.body and site.owner.body.get_text() == body for site in with_body.occurrences)
+    plain = nav.resolve_references(bound)
+    assert all(site.owner and site.owner.body is None for site in plain.occurrences)
+    caller.unlink()
+    rejected = nav.resolve_references(bound)
+    assert rejected.coverage.status == "partial"
+    assert len(rejected.coverage.dropped_locations) == 66
+    assert all(item.reason == "nonexistent_path" for item in rejected.coverage.dropped_locations)
+
+
 def test_matlab_reference_owner_coverage_matches_sites(tmp_path: pathlib.Path) -> None:
     """Distinguish a confirmed occurrence with no resolved owner from an unresolved candidate."""
     ls, server, root = _setup_refs_with_status_server(tmp_path)

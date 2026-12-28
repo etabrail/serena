@@ -18,14 +18,26 @@ from unittest.mock import patch
 
 
 def make_project(
-    root: Path, files: int, callers: int, sites: int, impact: bool, local_seeds: int, indirect: bool, vary_columns: bool
+    root: Path,
+    files: int,
+    callers: int,
+    sites: int,
+    impact: bool,
+    local_seeds: int,
+    indirect: bool,
+    vary_columns: bool,
+    alternate: bool = False,
 ) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
+    if alternate:
+        (root / "second.m").write_bytes(b"function y = second(x)\n    y = x + 2;\nend\n")
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
         indent = " " * (i + 3 if vary_columns else 4)
         body = f"{indent}y = callee(x);\n" * sites if 0 < i <= callers else "    y = x + 1;\n"
+        if alternate and 0 < i <= callers:
+            body += f"{indent}y = second(x);\n" * sites
         source = f"function y = {name}(x)\n{body}end\n"
         if impact and i == 0:
             source += "".join(f"function y = helper{j}(x)\n    y = x;\nend\n" for j in range(local_seeds))
@@ -46,6 +58,7 @@ def run_worker(
     trusted: bool,
     vary_columns: bool,
     trace_gc: bool,
+    alternate: bool,
 ) -> None:
     """Measure complete requests through a persistent server."""
     import solidlsp
@@ -110,11 +123,16 @@ def run_worker(
                 chains = [("callee.m", f"caller{i:04}.m", f"test_caller{i:04}.m") for i in range(1, callers + 1)]
             else:
                 nav = ls.get_authoritative_navigation()
-                source, _ = nav.capture_source_view("callee.m")
-                target = BoundNameTarget(source=source, selector=nav.parse_named_selector("callee"))
-                expected = [
-                    (f"caller{i:04}", line, i + 7 if vary_columns else 8) for i in range(1, callers + 1) for line in range(1, sites + 1)
-                ]
+                queries = []
+                for offset, name in enumerate(("callee", "second") if alternate else ("callee",)):
+                    source, _ = nav.capture_source_view(f"{name}.m")
+                    target = BoundNameTarget(source=source, selector=nav.parse_named_selector(name))
+                    expected = [
+                        (f"caller{i:04}", offset * sites + line, i + 7 if vary_columns else 8)
+                        for i in range(1, callers + 1)
+                        for line in range(1, sites + 1)
+                    ]
+                    queries.append((name, target, expected))
             send = ls.server.send_request
             rpc_ns = 0
 
@@ -133,6 +151,8 @@ def run_worker(
                 for _request in sys.stdin:
                     if trace_gc:
                         pauses[:] = [0, 0, 0]
+                    if not impact:
+                        name, target, expected = queries[int(_request) % len(queries)]
                     start = perf_counter_ns()
                     if impact:
                         report = provider.resolve_test_impact(seeds, max_depth=4, max_nodes=1024)
@@ -156,7 +176,7 @@ def run_worker(
 
                         # compare owners, order and coverage before returning the entire result for comparison
                         assert result.coverage.status == "complete", result.coverage
-                        assert result.target and result.target.name == "callee"
+                        assert result.target and result.target.name == name
                         actual = [
                             (o.owner.name if o.owner else None, o.range.start.line, o.range.start.character) for o in result.occurrences
                         ]
@@ -171,21 +191,26 @@ def run_worker(
 
 
 def compare(args: argparse.Namespace, output: TextIO) -> None:
-    """Alternate persistent workers, or run live sessions one at a time in argument order."""
+    """Rotate workers each round or run separate live sessions in argument order."""
     writer = csv.writer(output, lineterminator="\n")
     workload = {"files": args.files, "callers": args.callers, "sites": args.sites}
     if args.impact:
         workload["local_seeds"] = args.local_seeds
         workload["indirect"] = int(args.indirect)
+    if args.alternate:
+        workload["alternate"] = 1
     workload["vary_columns"] = int(args.vary_columns)
     workload["trusted"] = int(not args.untrusted)
     gc_columns = ["gc0_ms", "gc1_ms", "gc2_ms"] if args.trace_gc else []
     writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms", *gc_columns])
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "project"
-        make_project(root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect, args.vary_columns)
-        groups = [[pair] for pair in args.pair] if args.matlab else [args.pair]
-        reference = None
+        make_project(
+            root, args.files, args.callers, args.sites, args.impact, args.local_seeds, args.indirect, args.vary_columns, args.alternate
+        )
+        separate_sessions = args.matlab and not args.interleave_live
+        groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
+        references: dict[int, str] = {}
         for session, group in enumerate(groups, start=1):
             with ExitStack() as stack:
                 workers = []
@@ -206,6 +231,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "untrusted" if args.untrusted else "trusted",
                         "vary" if args.vary_columns else "fixed",
                         "gc" if args.trace_gc else "plain",
+                        "alternate" if args.alternate else "repeat",
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -220,10 +246,10 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         print(i, file=request, flush=True)
                         sample = json.loads(reply.readline())
                         result = reply.readline()
-                        assert result and (reference is None or reference == result), (label, i)
-                        reference = result
+                        query = i % 2 if args.alternate else 0
+                        assert result and references.setdefault(query, result) == result, (label, i)
                         if i >= 0:
-                            order = session if args.matlab else position
+                            order = session if separate_sessions else position
                             writer.writerow([*workload.values(), i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]])
                     output.flush()
                     workers.append(workers.pop(0))
@@ -237,13 +263,16 @@ def main() -> None:
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--sites", type=int, default=1, help="Calls per caller")
     parser.add_argument("--vary-columns", action="store_true", help="Indent each caller differently to give every call a unique range")
-    parser.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
+    operation.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
     parser.add_argument("--rounds", type=int, default=24)
     parser.add_argument("--matlab", default="", help="Use a live MATLAB installation and built servers")
+    parser.add_argument("--interleave-live", action="store_true", help="Keep one MATLAB session per pair and rotate queries each round")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     with args.output.open("w", encoding="utf-8", newline="") as output:
@@ -263,6 +292,7 @@ if __name__ == "__main__":
             sys.argv[9] == "trusted",
             sys.argv[10] == "vary",
             sys.argv[11] == "gc",
+            sys.argv[12] == "alternate",
         )
     else:
         main()
