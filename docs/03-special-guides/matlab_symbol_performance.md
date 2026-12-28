@@ -1,5 +1,7 @@
 # MATLAB workspace symbol performance
 
+See [MATLAB startup, parsing and the first workspace index](matlab_startup_performance.md) for measurements from a fresh process.
+
 Returning all 512 qualified functions took a median of 127.881 ms, down
 from 238.481 ms. Serena's work outside the stdio exchange fell from
 222.106 ms to 123.770 ms. Resolving each file and workspace root repeatedly

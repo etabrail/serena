@@ -794,6 +794,7 @@ def test_matlab_protocol_handshake_accepts_current_version_and_serves_workspace_
             "matlabConnectionTiming": "onStart",
             "indexWorkspace": expected_index_workspace,
             "prewarmGraphics": False,
+            "projectNotifications": False,
             "telemetry": False,
             "defaultEditor": False,
             "ignoredPaths": ignored_patterns,
