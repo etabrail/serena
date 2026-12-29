@@ -30,6 +30,11 @@ def sweep_callers(files: int) -> dict[str, list[int]]:
     return {name: [next(indices) for _ in range(count)] for count, name in enumerate(("callee", "pairFn", "tripleFn", "fourFn"), 1)}
 
 
+def stream_names(count: int) -> list[str]:
+    """Return the ordered function names for one pass through the callers."""
+    return ["callee", *(f"target{i:04}" for i in range(1, count))]
+
+
 def make_project(
     root: Path,
     files: int,
@@ -43,6 +48,7 @@ def make_project(
     spread: bool = False,
     mixed: bool = False,
     sweep: bool = False,
+    stream: int = 0,
 ) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
@@ -54,6 +60,9 @@ def make_project(
             selected.update(dict.fromkeys(indices, target))
     else:
         selected = dict.fromkeys(caller_indices(callers, files if spread else 0), "callee")
+    extra_targets = stream_names(stream)[1:]
+    for target in extra_targets:
+        (root / f"{target}.m").write_bytes(f"function y = {target}(x)\n    y = x + 1;\nend\n".encode())
     if alternate:
         (root / "second.m").write_bytes(b"function y = second(x)\n    y = x + 2;\nend\n")
     for i in range(files + 1):
@@ -62,6 +71,8 @@ def make_project(
         body = f"{indent}y = {selected[i]}(x);\n" * sites if i in selected else "    y = x + 1;\n"
         if mixed and i and i % 128 == 1 and i not in selected:
             body = "    folder = fileparts(mfilename('fullpath'));\n    y = x + numel(folder);\n    clear('folder');\n"
+        if stream and i in selected:
+            body += "".join(f"{indent}y = {target}(x);\n" * sites for target in extra_targets)
         if alternate and i in selected:
             body += f"{indent}y = second(x);\n" * sites
         source = f"function y = {name}(x)\n{body}end\n"
@@ -88,6 +99,7 @@ def run_worker(
     spread_over: int = 0,
     sweep: bool = False,
     cold: str = "reuse",
+    stream: int = 0,
 ) -> None:
     """Measure requests through one server instance."""
     import solidlsp
@@ -172,8 +184,10 @@ def run_worker(
                 targets = sweep_callers(spread_over) if sweep else {"callee": caller_indices(callers, spread_over)}
                 if alternate:
                     targets["second"] = targets["callee"]
-                for name, indices in targets.items():
-                    offset = sites if name == "second" else 0
+                if stream:
+                    targets = dict.fromkeys(stream_names(stream), targets["callee"])
+                for position, (name, indices) in enumerate(targets.items()):
+                    offset = sites * position if alternate or stream else 0
                     source, _ = nav.capture_source_view(f"{name}.m")
                     target = BoundNameTarget(source=source, selector=nav.parse_named_selector(name))
                     expected = [
@@ -272,6 +286,10 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         workload["warmups"] = args.warmups
     if args.sweep:
         workload["sweep"] = 1
+    if args.stream:
+        names = stream_names(args.stream)
+        workload["targets"] = args.stream
+        workload["target"] = ""
     if args.mixed:
         workload["mixed"] = 1
     if args.spread:
@@ -297,6 +315,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
             args.spread,
             args.mixed,
             args.sweep,
+            args.stream,
         )
         # start fresh workers sequentially so a competitor cannot index during the timed request
         separate_sessions = args.matlab and not args.interleave_live
@@ -329,6 +348,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         str(args.files if args.spread or args.sweep else 0),
                         "sweep" if args.sweep else "fixed",
                         "indexed" if args.after_index else "fresh" if args.fresh else "reuse",
+                        str(args.stream),
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -345,6 +365,9 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                     if args.sweep:
                         query = (0, 1, 2, 3, 3, 2, 1, 0)[i % 8]
                         workload["callers"] = query + 1
+                    elif args.stream:
+                        query = i % args.stream
+                        workload["target"] = names[query]
                     else:
                         query = i % 2 if args.alternate else 0
                     for position, (label, request, reply) in enumerate(workers, start=1):
@@ -371,6 +394,7 @@ def main() -> None:
     parser.add_argument("--vary-columns", action="store_true", help="Indent each caller differently to give every call a unique range")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--sweep", action="store_true", help="Rotate one to four spread callers per target in one workspace")
+    operation.add_argument("--stream", type=int, default=0, metavar="N", help="Cycle through N distinct functions called by the same files")
     operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
     operation.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
@@ -410,6 +434,7 @@ if __name__ == "__main__":
             int(sys.argv[13]),
             sys.argv[14] == "sweep",
             sys.argv[15],
+            int(sys.argv[16]),
         )
     else:
         main()

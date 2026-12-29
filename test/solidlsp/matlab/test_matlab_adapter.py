@@ -2007,7 +2007,9 @@ def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: 
     group = root / "group"
     group.mkdir()
     callers = [group / f"caller{i}.m" for i in reversed(range(20))]
-    files = [{"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("target", target, "foo")], "sites": []}]
+    files: list[dict[str, Any]] = [
+        {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("target", target, "foo")], "sites": []}
+    ]
     for caller in callers:
         caller.write_bytes(b"foo();\n")
         files.append(
@@ -2036,6 +2038,16 @@ def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: 
     second = ls.request_references_with_status("foo.m", 0, 9)
     assert [os.path.basename(loc["relativePath"]) for loc in second.locations] == expected[1:]
     assert sorted(item.reason for item in second.coverage.dropped_locations) == ["ignored_path", "nonexistent_path"]
+
+    # restore the same file and alternate between two spellings of its URI
+    callers[0].write_bytes(b"foo();\n")
+    original = callers[0].as_uri()
+    escaped = original.replace("/caller", "/%63aller")
+    for spelling in (escaped, original, escaped):
+        files[1]["revision"]["uri"] = spelling
+        restored = ls.request_references_with_status("foo.m", 0, 9)
+        assert [os.path.basename(loc["relativePath"]) for loc in restored.locations] == expected
+        assert [item.reason for item in restored.coverage.dropped_locations] == ["ignored_path"]
 
 
 def test_matlab_reference_runs_follow_edits_and_admission(tmp_path: pathlib.Path) -> None:

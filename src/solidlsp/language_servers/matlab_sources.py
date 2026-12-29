@@ -36,6 +36,15 @@ _T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
+class _SourceLocation:
+    """Lexical file identity independent of admission and revision evidence."""
+
+    path: str
+    authority: str
+    key: str
+
+
+@dataclass(frozen=True, slots=True)
 class _SourceRecord:
     """The lexical path and revision supplied for one file in a response."""
 
@@ -47,6 +56,7 @@ class _SourceRecord:
 class MatlabSourceTable:
     """Bind the source records of one response to unique admitted files."""
 
+    _DRIVE_URI = re.compile(r"^file:///[A-Za-z](?::|%3[aA])/")
     _OPEN_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
     _CLOSED_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
 
@@ -62,13 +72,23 @@ class MatlabSourceTable:
     @classmethod
     def checked_file_key(cls, uri: str) -> str:
         """Reject paths that can change file identity during URI decoding."""
-        cls._checked_authority(uri)
-        return cls.file_key(uri)
+        return cls._checked_location(uri).key
 
-    @staticmethod
+    @classmethod
+    def _checked_location(cls, uri: str) -> _SourceLocation:
+        # bypass the cache when a Windows URI can depend on the current drive
+        if os.name == "nt" and not cls._DRIVE_URI.match(uri):
+            return cls._parse_location(uri)
+        return cls._absolute_location(uri)
+
+    @classmethod
     @lru_cache(maxsize=4096)
-    def _checked_authority(uri: str) -> str:
-        """Validate the URI and return its normalized authority."""
+    def _absolute_location(cls, uri: str) -> _SourceLocation:
+        return cls._parse_location(uri)
+
+    @classmethod
+    def _parse_location(cls, uri: str) -> _SourceLocation:
+        """Validate the file URI and derive its lexical path, authority and comparison key."""
         if not uri.lower().startswith("file://"):
             raise ValueError("expected a file:// URI")
         if re.search(r"[\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})|%2[fF]", uri):
@@ -80,7 +100,8 @@ class MatlabSourceTable:
         decoded = unquote(uri, errors="strict")
         if "\\" in decoded or re.search(r"[\x00-\x1f\x7f]", decoded) or ".." in decoded.split("/"):
             raise ValueError("invalid file URI path")
-        return parsed.netloc.lower()
+        local = PathUtils.uri_to_path(uri)
+        return _SourceLocation(local, parsed.netloc.lower(), cls._path_key(local))
 
     @classmethod
     def validate_files(cls, files: Iterable[SymbolQueryFile]) -> None:
@@ -238,9 +259,8 @@ class MatlabSourceTable:
                 uri = item.get("uri")
                 if not isinstance(uri, str):
                     raise ValueError("expected a file:// URI")
-                authority = cls._checked_authority(uri)
-                path = PathUtils.uri_to_path(uri)
-                key = cls._path_key(path)
+                location = cls._checked_location(uri)
+                key = location.key
                 if key in seen:
                     raise ValueError(f"duplicate source record for URI {uri!r}")
                 seen.add(key)
@@ -248,7 +268,7 @@ class MatlabSourceTable:
                 expected = requested_by_key.get(key)
                 if expected is not None and evidence != expected.evidence:
                     raise ValueError("source evidence does not match the submitted revision")
-                parsed[uri] = _SourceRecord(path, authority, evidence)
+                parsed[uri] = _SourceRecord(location.path, location.authority, evidence)
             except (ValueError, OSError) as exc:
                 raise SolidLSPException(f"Invalid {method} response: sources[{idx}]: {exc}") from exc
         return parsed
