@@ -175,6 +175,30 @@ class TestMatlabLanguageServerReferences:
                 if expression != "gain.v":
                     assert before == [(path, 3, 12), *((path, 3 + offset, col) for offset, col in extra)], expression
 
+    def test_matlab_first_lookups(self, tmp_path: Path) -> None:
+        """Follow both calls when an unsaved rename changes the second column."""
+        caller = "trial.m"
+        names = ("scaleIt", "adjustSignal", "step9")
+        for name in names:
+            (tmp_path / f"{name}.m").write_text(f"function z = {name}(x)\n    z = 2*x;\nend\n", encoding="utf-8")
+        source = "function y = trial(x)\n    y = inner(x);\n    function z = inner(v)\n        z = scaleIt(v) + scaleIt(1);\n    end\nend\n"
+        (tmp_path / caller).write_text(source, encoding="utf-8")
+
+        with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(caller):
+            for name in (*names, names[0]):
+                text = source.replace("scaleIt", name)
+                ls.set_file_buffer_contents(caller, text)
+                line = text.splitlines()[3]
+                starts = [line.index(name), line.rindex(name)]
+                refs = ls.request_references_with_status(caller, 3, starts[0])
+                assert refs.coverage.status == "complete"
+                assert refs.coverage.symbol_scope == "workspace"
+                assert [(loc["relativePath"], loc["range"]) for loc in refs.locations] == [
+                    (caller, {"start": {"line": 3, "character": col}, "end": {"line": 3, "character": col + len(name)}}) for col in starts
+                ]
+                definition = ls.request_definition(caller, 3, starts[1])
+                assert [(loc["relativePath"], loc["range"]["start"]) for loc in definition] == [(f"{name}.m", {"line": 0, "character": 13})]
+
     def test_matlab_path_across_edits(self, tmp_path: Path) -> None:
         """Follow a shared function across a local shadow and a watched declaration change."""
         caller = "trial.m"

@@ -1,5 +1,7 @@
 # MATLAB navigation after an unsaved edit
 
+See [the follow-up study](matlab_first_lookups.md) for first visits to new names.
+
 When a nested call returned to a workspace function, the median
 time for an edit, definition and reference search fell from
 **177.407 ms to 9.487 ms**. The updated server won 48/48 pairs.
