@@ -96,7 +96,7 @@ class FileSystemSyncTestCase:
 
             # subsequent external changes are governed by the selected strategy
             (repo_root / self._CALLER_REL_PATH).unlink()
-            assert project.ls_sync_file_system_changes() == (1 if strategy == "full" else 0)
+            assert project.ls_sync_file_system_changes() == (1 if strategy != "none" else 0)
 
     def run(self, tmp_path):
         # Work on an isolated copy so we can freely create/edit/delete files under the project root.
@@ -141,7 +141,7 @@ class FileSystemSyncTestCase:
             assert project.ls_sync_file_system_changes() == num_expected_events, f"expected {num_expected_events} {event_type} event(s)"
 
 
-@pytest.mark.parametrize("strategy", ["full", "none"])
+@pytest.mark.parametrize("strategy", ["auto", "full", "none"])
 def test_create_text_file_updates_references_before_polling(tmp_path: Path, strategy: str) -> None:
     FileSystemSyncTestCase(use_serena_tool=False).run_serena_creation(tmp_path, strategy)
 
@@ -245,6 +245,8 @@ def test_new_csharp_file_is_folded_into_compilation(tmp_path):
         project = agent.get_active_project_or_raise()
         ls = next(iter(agent.get_language_server_manager_or_raise().iter_language_servers()))
 
+        # Roslyn can regenerate assembly metadata during startup. Isolate the new source event.
+        project.ls_sync_file_system_changes()
         new_file_abs.write_text(
             "using TestProject.Models;\n\n"
             "namespace TestProject;\n\n"
@@ -282,6 +284,8 @@ def test_new_vbnet_file_is_folded_into_compilation(tmp_path):
         project = agent.get_active_project_or_raise()
         ls = next(iter(agent.get_language_server_manager_or_raise().iter_language_servers()))
 
+        # Roslyn can regenerate assembly metadata during startup. Isolate the new source event.
+        project.ls_sync_file_system_changes()
         (repo_root / "UsesCalculator.vb").write_text(
             "Namespace TestProject\n"
             "    Public Class UsesCalculator\n"

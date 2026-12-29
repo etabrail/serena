@@ -1694,14 +1694,14 @@ class SolidLanguageServer(ABC):
         to fold a new file into their index. Override this for a language server whose project system needs
         an explicit reload to become aware of a file that did not exist when the project was first loaded.
         """
-        for companion in self._iter_companion_servers():
+        for companion in self._file_event_companions():
             companion.notify_files_created(relative_file_paths)
 
     def notify_watched_files_changed(self, params: lsp_types.DidChangeWatchedFilesParams) -> None:
         """Send ``workspace/didChangeWatchedFiles`` to this server and any running companion servers."""
         if self.server.is_running():
             self.server.notify.did_change_watched_files(params)
-        for companion in self._iter_companion_servers():
+        for companion in self._file_event_companions():
             companion.notify_watched_files_changed(params)
 
     # --- Cross-workspace / additional workspace folder support ---
@@ -1735,9 +1735,14 @@ class SolidLanguageServer(ABC):
             if workspaces is None:
                 workspaces = [str(Path(ls.repository_root_path).resolve())]
             for workspace in workspaces:
-                if path.is_relative_to(workspace):
+                root = Path(workspace)
+                if workspace in getattr(ls, "_abs_workspace_folders_additional", ()) and getattr(
+                    getattr(ls, "config", None), "is_project_trusted", True
+                ):
+                    root = root.resolve()
+                if path.is_relative_to(root):
                     return SolidLanguageServer.PathWorkspaceStatus(
-                        ls=ls, is_in_workspace_folder=True, workspace_root=str(workspace), resolve_abs_path=path
+                        ls=ls, is_in_workspace_folder=True, workspace_root=str(root), resolve_abs_path=path
                     )
             return SolidLanguageServer.PathWorkspaceStatus(ls=ls, is_in_workspace_folder=False, resolve_abs_path=path)
 
@@ -1810,6 +1815,11 @@ class SolidLanguageServer(ABC):
         is_trusted = bool(getattr(getattr(self, "config", None), "is_project_trusted", True))
         has_workspaces = bool(getattr(self, "_abs_workspace_folders_all", None))
         if has_dots or is_abs or (not is_trusted and has_workspaces):
+            # keep the configured URI for trusted additional roots, including links within them
+            if is_trusted:
+                lexical = Path(os.path.abspath(p))
+                if any(lexical.is_relative_to(root) for root in getattr(self, "_abs_workspace_folders_additional", ())):
+                    return lexical
             resolved = p.resolve()
             if has_workspaces:
                 self.PathWorkspaceStatus.from_abs_resolved_path(resolved, self).check_within_workspace_or_raise()
@@ -1916,6 +1926,27 @@ class SolidLanguageServer(ABC):
         Override in subclasses that track indexing progress.
         Default implementation is a no-op.
         """
+
+    _local_delivery: contextvars.ContextVar["SolidLanguageServer | None"] = contextvars.ContextVar("local_delivery", default=None)
+
+    def file_event_recipients(self) -> Iterator["SolidLanguageServer"]:
+        """Yield running recipients for independently retryable file notifications."""
+        yield self
+        for companion in self._iter_companion_servers():
+            if companion.is_running():
+                yield from companion.file_event_recipients()
+
+    def _file_event_companions(self) -> tuple["SolidLanguageServer", ...]:
+        return () if self._local_delivery.get() is self else self._iter_companion_servers()
+
+    @contextmanager
+    def local_file_delivery(self) -> Iterator[None]:
+        """Deliver to this adapter only when companions have their own outstanding batches."""
+        token = self._local_delivery.set(self)
+        try:
+            yield
+        finally:
+            self._local_delivery.reset(token)
 
     def _iter_companion_servers(self) -> tuple["SolidLanguageServer", ...]:
         """Return active companion language servers managed by this composite adapter."""
@@ -2393,17 +2424,11 @@ class SolidLanguageServer(ABC):
         """
         _tx_lock, res_lock, reserved_paths, reserved_prefixes = self._ensure_reservation_state()
         effective_token = transaction_token if transaction_token is not None else _ACTIVE_TRANSACTION_TOKEN.get()
-        identities = self._reservation_path_identities(abs_path)
+        # avoid resolving every source path when no transaction owns a reservation
         with res_lock:
-            reserved_here = any(
-                self._is_path_reserved_locked(
-                    norm,
-                    reserved_paths,
-                    reserved_prefixes,
-                    effective_token,
-                    ignore_owner=ignore_owner,
-                )
-                for norm in identities
+            reserved_here = bool(reserved_paths or reserved_prefixes) and any(
+                self._is_path_reserved_locked(norm, reserved_paths, reserved_prefixes, effective_token, ignore_owner=ignore_owner)
+                for norm in self._reservation_path_identities(abs_path)
             )
         if reserved_here:
             return True
@@ -2615,7 +2640,7 @@ class SolidLanguageServer(ABC):
                 self._published_diagnostics_generation += 1
                 diag_cond.notify_all()
 
-        for companion in self._iter_companion_servers():
+        for companion in self._file_event_companions():
             companion.invalidate_caches_for_paths(abs_paths, dir_prefixes)
 
     @contextmanager
@@ -2722,7 +2747,7 @@ class SolidLanguageServer(ABC):
                     return fb
         return None
 
-    def resync_open_buffer_for_path(self, abs_path: Path, *, force: bool = False) -> bool:
+    def resync_open_buffer_for_path(self, abs_path: Path, *, force: bool = False, reload_clean: bool = False) -> bool:
         """
         If ``abs_path`` currently matches one or more open buffers in this language server
         (across canonical realpath and lexical symlink/alias identities), re-check each
@@ -2732,6 +2757,7 @@ class SolidLanguageServer(ABC):
         This is required for servers (such as MATLAB LS and pyright) that treat open client buffers
         as authoritative over ``workspace/didChangeWatchedFiles`` notifications.
 
+        :param reload_clean: reread clean buffers even when metadata matches the previous save
         :return: ``True`` if at least one matching open buffer was found and synced, ``False`` otherwise.
         """
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
@@ -2742,20 +2768,22 @@ class SolidLanguageServer(ABC):
             for candidate in self.open_file_buffers.values():
                 if candidate.ref_count <= 0:
                     continue
-                if not candidate._is_open_in_ls and self.can_open_in_ls(candidate):
+                if not reload_clean and not candidate._is_open_in_ls and self.can_open_in_ls(candidate):
                     continue
                 if self._reservation_path_identities(candidate.abs_path) & target_identities:
                     matched_buffers.append(candidate)
 
             for fb in matched_buffers:
-                if force or not self.can_open_in_ls(fb):
+                if reload_clean and fb._is_dirty_in_memory:
+                    continue
+                if force or reload_clean or not self.can_open_in_ls(fb):
                     fb.reload_from_disk()
                 else:
                     fb.ensure_open_in_ls()
                 synced_any = True
 
-        for companion in self._iter_companion_servers():
-            if companion.resync_open_buffer_for_path(abs_path, force=force):
+        for companion in self._file_event_companions():
+            if companion.resync_open_buffer_for_path(abs_path, force=force, reload_clean=reload_clean):
                 synced_any = True
         return synced_any
 
@@ -2777,7 +2805,7 @@ class SolidLanguageServer(ABC):
                             del self.open_file_buffers[fb.uri]
                     closed = True
 
-        for companion in self._iter_companion_servers():
+        for companion in self._file_event_companions():
             if companion.close_workspace_activation_buffer_for_path(abs_path):
                 closed = True
         return closed

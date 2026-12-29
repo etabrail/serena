@@ -1023,6 +1023,7 @@ class LanguageServerConfig:
         *,
         require_within_root: bool = False,
         is_project_trusted: bool = True,
+        preserve_links: bool = False,
     ) -> list[str]:
         from serena.util.file_system import is_symlink_or_junction
 
@@ -1082,6 +1083,9 @@ class LanguageServerConfig:
             if not os.path.exists(abs_path):
                 log.error("Workspace folder does not exist: %s; skipping", abs_path)
                 continue
+            if preserve_links:
+                # keep the server's workspace URI valid when the target of a trusted link changes
+                abs_path = lexical_path
             if abs_path in abs_workspace_folders:
                 log.warning("Duplicate workspace folder: %s; skipping", abs_path)
                 continue
@@ -1117,4 +1121,5 @@ class LanguageServerConfig:
             project_root,
             require_within_root=not self.is_project_trusted,
             is_project_trusted=self.is_project_trusted,
+            preserve_links=self.is_project_trusted,
         )

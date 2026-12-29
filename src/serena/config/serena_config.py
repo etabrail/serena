@@ -237,6 +237,7 @@ class LineEnding(Enum):
 class LanguageServerFileSystemSyncStrategy(Enum):
     """Strategy for notifying language servers of file changes made outside Serena."""
 
+    AUTO = "auto"
     FULL = "full"
     NONE = "none"
 
@@ -1785,7 +1786,7 @@ class SerenaConfig(SharedConfig, ModeSelectionDefinitionWithBaseModes):
                     f"Ignoring invalid ls_file_system_sync_strategy {value!r} in the {source} configuration. Valid values are {valid}."
                 )
 
-        return LanguageServerFileSystemSyncStrategy.FULL
+        return LanguageServerFileSystemSyncStrategy.AUTO
 
     def get_ls_priority(self, ls_id: LanguageServerIdLike) -> int:
         """

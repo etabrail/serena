@@ -207,11 +207,11 @@ class TestLanguageServerFileSystemSyncStrategy:
             ls_file_system_sync_strategy=strategy,
         )
 
-    def test_unset_strategy_uses_recommended_full_strategy(self):
+    def test_unset_strategy_uses_auto(self):
         config = SerenaConfig()
 
         assert config.ls_file_system_sync_strategy is None
-        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.FULL
+        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.AUTO
 
     def test_project_strategy_overrides_global_strategy(self):
         config = SerenaConfig(ls_file_system_sync_strategy="none")
@@ -833,7 +833,7 @@ class TestSerenaConfigLoadSave:
         with caplog.at_level(logging.WARNING):
             strategy = config.determine_ls_file_system_sync_strategy()
 
-        assert strategy == LanguageServerFileSystemSyncStrategy.FULL
+        assert strategy == LanguageServerFileSystemSyncStrategy.AUTO
         assert any("ls_file_system_sync_strategy" in msg for msg in caplog.messages)
 
     def test_unset_file_system_sync_strategy_is_loaded_and_persisted(self):
@@ -842,7 +842,7 @@ class TestSerenaConfigLoadSave:
         config = SerenaConfig.from_config_file(generate_if_missing=False)
 
         assert config.ls_file_system_sync_strategy is None
-        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.FULL
+        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.AUTO
         assert SerenaConfig.from_config_file(generate_if_missing=False).ls_file_system_sync_strategy is None
 
     def test_missing_file_system_sync_strategy_is_migrated_to_unset(self):
@@ -851,7 +851,7 @@ class TestSerenaConfigLoadSave:
         config = SerenaConfig.from_config_file(generate_if_missing=False)
         persisted_config = load_yaml(str(self.master_config_path))
 
-        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.FULL
+        assert config.determine_ls_file_system_sync_strategy() == LanguageServerFileSystemSyncStrategy.AUTO
         assert "ls_file_system_sync_strategy" in persisted_config
         assert persisted_config["ls_file_system_sync_strategy"] is None
 

@@ -29,7 +29,7 @@ from solidlsp.ls import CodeActionItem, LSPFileBuffer
 from solidlsp.ls_exceptions import StaleSymbolSourceError
 from solidlsp.ls_process import request_cancellation_scope
 from solidlsp.ls_utils import PathUtils, TextStepper, TextUtils
-from solidlsp.lsp_protocol_handler.lsp_types import DidChangeWatchedFilesParams, FileChangeType, FileEvent
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, FileEvent
 from solidlsp.mutations import (
     CommittedSyncFailedError,
     MutationPlan,
@@ -51,7 +51,7 @@ from solidlsp.symbol_source import (
     VerifiedSourceView,
 )
 
-from .ls_manager import LanguageServerFileChangeEvent
+from .ls_manager import FileChangeBatch, FileChangeDelivery, LanguageServerFileChangeEvent, LanguageServerManager
 from .project import Project
 from .util.file_proxy import FileProxy
 from .util.file_system import is_symlink_or_junction, normalize_platform_path, write_bytes_atomic, write_file_atomic
@@ -506,6 +506,8 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         ls_manager = self._symbol_retriever.get_ls_manager()
         if not ls_manager.has_suitable_ls_for_file(relative_path):
             return
+        change_type = FileChangeType.Changed if existed else FileChangeType.Created
+        event = LanguageServerFileChangeEvent.capture(relative_path, change_type, Path(abs_path))
         if existed and hasattr(ls_manager, "iter_running_language_servers"):
             target_path = Path(abs_path)
             for running_ls in ls_manager.iter_running_language_servers():
@@ -515,15 +517,14 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     running_ls.resync_open_buffer_for_path(target_path)
                 except Exception:
                     log.debug("Failed to force-resync open buffer after create_file for %s", relative_path, exc_info=True)
-        change_type = FileChangeType.Changed if existed else FileChangeType.Created
-        ls_manager.send_project_file_events([LanguageServerFileChangeEvent(relative_path, change_type)])
+        ls_manager.send_project_file_events([event])
 
     def _on_file_created(self, relative_path: str) -> None:
         # notify language servers of the new file so they can index it
         ls_manager = self._symbol_retriever.get_ls_manager()
         if not ls_manager.has_suitable_ls_for_file(relative_path):
             return
-        events = [LanguageServerFileChangeEvent(relative_path, FileChangeType.Created)]
+        events = [LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Created, Path(self.project_root) / relative_path)]
         ls_manager.send_project_file_events(events)
 
     def _get_language_server(self, relative_path: str) -> SolidLanguageServer:
@@ -577,6 +578,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         super()._save_edited_file(edited_file)
 
         abs_path = Path(os.path.join(self.project_root, edited_file.relative_path))
+        event = LanguageServerFileChangeEvent.capture(edited_file.relative_path, FileChangeType.Changed, abs_path)
         lang_server.mark_file_buffer_saved(edited_file.relative_path)
         lang_server.invalidate_caches_for_paths([abs_path])
         ls_manager = getattr(self.project, "language_server_manager", None)
@@ -592,11 +594,12 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     except Exception:
                         log.debug("Failed to resync sibling open buffer for %s", abs_path, exc_info=True)
             if hasattr(ls_manager, "send_project_file_events"):
-                ls_manager.send_project_file_events([LanguageServerFileChangeEvent(edited_file.relative_path, FileChangeType.Changed)])
+                ls_manager.send_project_file_events([event])
 
     def restore_raw_bytes(self, relative_path: str, raw_bytes: bytes) -> None:
         super().restore_raw_bytes(relative_path, raw_bytes)
         abs_path = Path(os.path.join(self.project_root, relative_path))
+        event = LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Changed, abs_path)
         lang_server = self._get_language_server(relative_path)
         try:
             lang_server.resync_open_buffer_for_path(abs_path, force=True)
@@ -618,7 +621,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
                     except Exception:
                         log.debug("Failed to resync sibling open buffer during rollback for %s", abs_path, exc_info=True)
             if hasattr(ls_manager, "send_project_file_events"):
-                ls_manager.send_project_file_events([LanguageServerFileChangeEvent(relative_path, FileChangeType.Changed)])
+                ls_manager.send_project_file_events([event])
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:
@@ -701,6 +704,7 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
     class _FinalStateEvent:
         uri: str
         change_type: FileChangeType
+        observation: LanguageServerFileChangeEvent | None
 
     @dataclass(frozen=True)
     class _FinalStateChanges:
@@ -876,7 +880,9 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
             key = (uri, int(change_type))
             if key not in seen_events:
                 seen_events.add(key)
-                events.append(LanguageServerCodeEditor._FinalStateEvent(uri, change_type))
+                kind = kind_before if change_type == FileChangeType.Deleted else kind_after
+                observation = LanguageServerFileChangeEvent.capture(lex_path, change_type, Path(lex_path)) if kind == "file" else None
+                events.append(LanguageServerCodeEditor._FinalStateEvent(uri, change_type, observation))
 
         for lex_path, kind_before in initial_path_state.values():
             uri_lex = Path(lex_path).as_uri()
@@ -942,92 +948,44 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         poll_lock_held: bool = False,
         require_complete_workspace: bool = True,
     ) -> None:
-        """
-        Shared final-state synchronization sequence used on BOTH commit and rollback:
-        1. Purge Serena raw/high-level symbol + diagnostic caches for all old/new paths.
-        2. Publish ONE single `workspace/didChangeWatchedFiles` batch (`Deleted` before `Created` before `Changed`).
-        3. Atomically update `LanguageServerFileChangeNotifier` polling baseline.
-        4. Await ONE `sync_after_workspace_mutation` barrier.
-        """
-        ls_manager = getattr(self.project, "language_server_manager", None)
-        servers_to_notify: list[SolidLanguageServer] = [lang_server]
-        if ls_manager is not None and hasattr(ls_manager, "iter_running_language_servers"):
-            for other_ls in ls_manager.iter_running_language_servers():
-                if other_ls is not lang_server:
-                    servers_to_notify.append(other_ls)
-
+        """Record the final state before delivering the commit or rollback to each recipient."""
+        manager = getattr(self.project, "language_server_manager", None)
+        delivery = manager.file_delivery if isinstance(manager, LanguageServerManager) else FileChangeDelivery()
+        servers = [lang_server]
+        if manager is not None and hasattr(manager, "iter_running_language_servers"):
+            servers.extend(manager.iter_running_language_servers())
+        recipients = delivery.recipients(servers)
         changes: list[FileEvent] = [{"uri": event.uri, "type": event.change_type} for event in final_changes.events]
-        watched_params: DidChangeWatchedFilesParams = {"changes": changes}
-        changed_paths = [
-            Path(PathUtils.uri_to_path(event.uri)) for event in final_changes.events if event.change_type == FileChangeType.Changed
-        ]
-        deleted_paths = [
-            Path(PathUtils.uri_to_path(event.uri)) for event in final_changes.events if event.change_type == FileChangeType.Deleted
-        ]
+        for server in recipients:
+            batch = FileChangeBatch(changes if server.is_running() else [], list(mutated_abs_paths), dir_prefixes, force=True)
+            if server is not lang_server and server.is_running():
+                for event in final_changes.events:
+                    if event.change_type == FileChangeType.Deleted:
+                        batch.deleted.append(Path(PathUtils.uri_to_path(event.uri)))
+                    elif event.change_type == FileChangeType.Changed:
+                        batch.changed.append(Path(PathUtils.uri_to_path(event.uri)))
+            delivery.enqueue(server, batch)
 
-        for target_ls in servers_to_notify:
-            if target_ls is lang_server:
-                target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
-                if changes and target_ls.is_running():
-                    if isinstance(target_ls, SolidLanguageServer):
-                        target_ls.notify_watched_files_changed(watched_params)
-                    else:
-                        target_ls.server.notify.did_change_watched_files(watched_params)
-                continue
+        # a formatter can save again while the servers are processing the batch
+        if manager is not None and hasattr(manager, "update_file_change_baseline"):
+            observations = [event.observation for event in final_changes.events if event.observation is not None]
+            manager.update_file_change_baseline(list(mutated_abs_paths), observations=observations, _poll_lock_held=poll_lock_held)
+        delivery.flush(recipients)
 
-            try:
-                target_ls.invalidate_caches_for_paths(mutated_abs_paths, dir_prefixes)
-            except Exception:
-                log.debug("Failed to invalidate caches on sibling LS %s", target_ls.ls_id, exc_info=True)
-            if changes and target_ls.is_running():
-                try:
-                    if isinstance(target_ls, SolidLanguageServer):
-                        target_ls.notify_watched_files_changed(watched_params)
-                    else:
-                        target_ls.server.notify.did_change_watched_files(watched_params)
-                except Exception:
-                    log.debug("Failed to send didChangeWatchedFiles to sibling LS %s", target_ls.ls_id, exc_info=True)
-            if target_ls.is_running():
-                for deleted_path in deleted_paths:
-                    try:
-                        target_ls.close_workspace_activation_buffer_for_path(deleted_path)
-                    except Exception:
-                        log.debug("Failed to close activation buffer on sibling LS for %s", deleted_path, exc_info=True)
-                for changed_path in changed_paths:
-                    try:
-                        try:
-                            target_ls.resync_open_buffer_for_path(changed_path, force=True)
-                        except TypeError:
-                            target_ls.resync_open_buffer_for_path(changed_path)
-                    except Exception:
-                        log.debug("Failed to resync open buffer on sibling LS for %s", changed_path, exc_info=True)
-
-        if ls_manager is not None and hasattr(ls_manager, "update_file_change_baseline"):
-            if poll_lock_held:
-                try:
-                    ls_manager.update_file_change_baseline(list(mutated_abs_paths), _poll_lock_held=True)
-                except TypeError:
-                    ls_manager.update_file_change_baseline(list(mutated_abs_paths))
-            else:
-                ls_manager.update_file_change_baseline(list(mutated_abs_paths))
-
+        # wait for this edit only. A retry of file notifications must not repeat a transaction.
+        uris = list(final_changes.changed_uris)
         with request_cancellation_scope(None):
             if require_complete_workspace:
-                sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
+                result = lang_server.sync_after_workspace_mutation(uris)
             else:
                 try:
-                    sync_res = lang_server.sync_after_workspace_mutation(
-                        list(final_changes.changed_uris),
-                        require_complete_workspace=False,
-                    )
-                except TypeError:
-                    sync_res = lang_server.sync_after_workspace_mutation(list(final_changes.changed_uris))
-        if isinstance(sync_res, MutationSyncFailure):
-            raise CommittedSyncFailedError(
-                executed_operations=[],
-                failed_uris=list(sync_res.failed_uris),
-                reason=sync_res.describe(),
-            )
+                    result = lang_server.sync_after_workspace_mutation(uris, require_complete_workspace=False)
+                except TypeError as exc:
+                    if "require_complete_workspace" not in str(exc):
+                        raise
+                    result = lang_server.sync_after_workspace_mutation(uris)
+        if isinstance(result, MutationSyncFailure):
+            raise CommittedSyncFailedError(executed_operations=[], failed_uris=list(result.failed_uris), reason=result.describe())
 
     @dataclass(frozen=True)
     class _WorkspaceEditSimulationResult:

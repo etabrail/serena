@@ -295,8 +295,8 @@ class SvelteLanguageServer(LanguageServerWithTypeScriptCompanion):
                 self._mirror_ts_js_change_to_svelte(fb)
 
     @override
-    def resync_open_buffer_for_path(self, abs_path: pathlib.Path, *, force: bool = False) -> bool:
-        synced = super().resync_open_buffer_for_path(abs_path, force=force)
+    def resync_open_buffer_for_path(self, abs_path: pathlib.Path, *, force: bool = False, reload_clean: bool = False) -> bool:
+        synced = super().resync_open_buffer_for_path(abs_path, force=force, reload_clean=reload_clean)
         if synced:
             _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
             with res_lock:

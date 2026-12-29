@@ -1,0 +1,482 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Incremental source discovery for local Windows workspaces."""
+
+import os
+import stat
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from serena.ls_manager import (
+    LanguageServerFileChangeEventDetector,
+    LanguageServerFileChangeNotifier,
+    _TrackedSourceFile,
+)
+from serena.lsp.lsp_backend import configured_language_servers_context
+from serena.ntfs import NtfsJournal
+from serena.util.file_system import is_symlink_or_junction
+from solidlsp import SolidLanguageServer
+from solidlsp.ls_utils import PathUtils
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
+
+if TYPE_CHECKING:
+    from serena.project import Project
+
+
+@dataclass
+class SyncWork:
+    """Aggregate cost of one synchronization. No journal paths are retained."""
+
+    entries: int = 0
+    listings: int = 0
+    listed_names: int = 0
+    directories: int = 0
+    links: int = 0
+    uncertain: int = 0
+    reserved: int = 0
+    rechecks: int = 0
+    records: int = 0
+    journal_bytes: int = 0
+    scans: int = 0
+    recovery: str | None = None
+
+
+@dataclass(frozen=True)
+class _Root:
+    path: Path
+    owners: tuple[SolidLanguageServer, ...] = ()
+
+
+@dataclass(eq=False)
+class _Entry:
+    """One logical path. Several entries can refer to the same physical object."""
+
+    root: _Root
+    parent: "_Entry | None"
+    path: Path
+    resolved: Path
+    device: int
+    number: int
+    link: bool
+    directory: bool
+    source: _TrackedSourceFile | None = None
+    children: dict[str, "_Entry"] = field(default_factory=dict)
+    active: bool = True
+
+
+@dataclass
+class _Volume:
+    journal: NtfsJournal | None
+    references: dict[int, set[_Entry]] = field(default_factory=lambda: defaultdict(set))
+    boundaries: set[_Entry] = field(default_factory=set)
+    acknowledged: dict[str, int] = field(default_factory=dict)
+
+
+class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
+    """Reconcile the changed part of a workspace under the notifier's poll lock."""
+
+    def __init__(self, project: "Project", notifier: LanguageServerFileChangeNotifier) -> None:
+        self._project = project
+        self._notifier = notifier
+        self._roots: dict[Path, _Root] = {}
+        self._volumes: dict[tuple[str, int], _Volume] = {}
+        self._paths: dict[Path, set[_Entry]] = defaultdict(set)
+        self._candidates: dict[str, set[_Entry]] = defaultdict(set)
+        self._baseline: dict[str, _TrackedSourceFile] = {}
+        self._dirty: set[str] = set()
+        self._writes: set[str] = set()
+        self._check: set[_Entry] = set()
+        self._match_shebang = False
+        self._missing: set[tuple[_Entry | None, Path]] = set()
+        self._initialized = False
+        self._reset = False
+        self._trusted = project.is_trusted()
+        self.work = SyncWork()
+
+    def close(self) -> None:
+        self._release_index()
+        self._roots.clear()
+        self._baseline.clear()
+        self._dirty.clear()
+        self._writes.clear()
+        self._initialized = False
+
+    def _release_index(self) -> None:
+        for volume in self._volumes.values():
+            if volume.journal is not None:
+                volume.journal.close()
+        self._volumes.clear()
+        self._clear_entries()
+
+    def _clear_entries(self) -> None:
+        self._paths.clear()
+        self._check.clear()
+        self._missing.clear()
+        self._candidates.clear()
+
+    def reset_baseline(self) -> None:
+        self._reset = True
+
+    def _configured_roots(self, servers: Sequence[SolidLanguageServer]) -> dict[Path, _Root]:
+        path = Path(self._project.project_root)
+        external = self._notifier._build_external_roots_to_servers(path.resolve(), servers)
+        return {path: _Root(path), **{p: _Root(p, tuple(owners)) for p, owners in external.values()}}
+
+    def _eligible(self, root: _Root, path: Path, directory: bool) -> bool:
+        if root.owners:
+            if directory:
+                return not all(s.is_ignored_dirname(path.name) for s in root.owners)
+            return any(s.get_source_fn_matcher().is_relevant_file(str(path)) for s in root.owners)
+        return not self._project._is_ignored_relative_path(str(path.relative_to(root.path)), is_file=not directory)
+
+    def _watch_script(self, root: _Root, path: Path) -> bool:
+        """An edit can turn an extensionless file into a source script without renaming it."""
+        if not self._match_shebang or os.path.splitext(path.name)[1]:
+            return False
+        return bool(root.owners) or not self._project._is_ignored_relative_path(
+            str(path.relative_to(root.path)), is_file=True, ignore_non_source_files=False
+        )
+
+    def _add(self, root: _Root, parent: _Entry | None, path: Path, *, directory_hint: bool | None = None) -> None:
+        # Use directory attributes to skip ordinary ignored names before opening them.
+        if parent is not None and self._notifier._is_staging_name(path.name):
+            return
+        eligible = directory_hint is not None and self._eligible(root, path, directory_hint)
+        if directory_hint is not None and not eligible and (directory_hint or not self._watch_script(root, path)):
+            return
+        link = directory_hint is None and is_symlink_or_junction(path)
+        if parent is not None and link and not self._trusted:
+            return
+        try:
+            resolved = path.resolve(strict=True) if parent is None or link else parent.resolved / path.name
+            info = resolved.stat()
+        except PermissionError:
+            raise
+        except (OSError, RuntimeError):
+            if parent is None or link or os.path.lexists(path):
+                self._missing.add((parent, path))
+            return
+        directory = stat.S_ISDIR(info.st_mode)
+        if parent is not None and directory_hint != directory:
+            eligible = self._eligible(root, path, directory)
+            if not eligible and (directory or not self._watch_script(root, path)):
+                if link:
+                    self._missing.add((parent, path))
+                return
+        if directory and link:
+            ancestor = parent
+            while ancestor is not None:
+                if (ancestor.device, ancestor.number) == (info.st_dev, info.st_ino):
+                    self._missing.add((parent, path))
+                    return
+                ancestor = ancestor.parent
+        if not directory and not stat.S_ISREG(info.st_mode):
+            return
+
+        # establish coverage before walking a new volume. The first poll replays overlapping writes.
+        volume_key = NtfsJournal.volume_key(resolved, info.st_dev)
+        if volume_key not in self._volumes:
+            self._volumes[volume_key] = _Volume(NtfsJournal.open(resolved))
+        volume = self._volumes[volume_key]
+        entry = _Entry(root, parent, path, resolved, info.st_dev, info.st_ino, link, directory)
+        if parent is None or link:
+            volume.boundaries.add(entry)
+            self._check.add(entry)
+        if parent is not None:
+            parent.children[path.name] = entry
+        self._paths[path].add(entry)
+        volume.references[entry.number].add(entry)
+        self.work.entries += 1
+        if directory:
+            self.work.directories += 1
+            self._walk(entry)
+            return
+
+        # a stream already open at discovery may coalesce further writes until its last close.
+        key = os.path.normcase(str(resolved))
+        previous = self._baseline.get(key)
+        signature = (info.st_mtime_ns, info.st_size)
+        observed_write = previous is not None and previous.identity == (entry.device, entry.number) and previous.stat_sig != signature
+        if volume.journal is not None and volume.journal.needs_recheck(resolved, entry.number, observed_write):
+            self.work.uncertain += 1
+            self._check.add(entry)
+        if not eligible:
+            return
+        relative = PathUtils.get_relative_path(str(path), self._project.project_root)
+        entry.source = _TrackedSourceFile(
+            resolved,
+            path,
+            relative if relative is not None else str(path),
+            path.name,
+            not root.owners,
+            root.path if root.owners else None,
+            signature,
+            (entry.device, entry.number),
+        )
+        self._candidates[key].add(entry)
+        self._dirty.add(key)
+
+    def _walk(self, entry: _Entry) -> None:
+        self.work.listings += 1
+        # A partial enumeration must not turn unseen entries into deletions.
+        with os.scandir(entry.path) as children:
+            for child in children:
+                self.work.listed_names += 1
+                directory = None if is_symlink_or_junction(child) else child.is_dir(follow_symlinks=False)
+                self._add(entry.root, entry, entry.path / child.name, directory_hint=directory)
+
+    def _remove(self, entry: _Entry) -> None:
+        for child in list(entry.children.values()):
+            self._remove(child)
+        if entry.parent is not None:
+            del entry.parent.children[entry.path.name]
+        entry.active = False
+        self._check.discard(entry)
+        volume = self._volumes[NtfsJournal.volume_key(entry.resolved, entry.device)]
+        volume.boundaries.discard(entry)
+        volume.references[entry.number].remove(entry)
+        if not volume.references[entry.number]:
+            del volume.references[entry.number]
+        self._paths[entry.path].remove(entry)
+        if not self._paths[entry.path]:
+            del self._paths[entry.path]
+        if entry.source is not None:
+            key = os.path.normcase(str(entry.resolved))
+            self._candidates[key].remove(entry)
+            if not self._candidates[key]:
+                del self._candidates[key]
+            self._dirty.add(key)
+
+    def _replace(self, entry: _Entry) -> None:
+        self._remove(entry)
+        self._add(entry.root, entry.parent, entry.path)
+
+    def _refresh(self, entry: _Entry) -> None:
+        if not entry.active:
+            return
+        if entry.directory:
+            try:
+                resolved = entry.path.resolve(strict=True)
+                info = resolved.stat()
+                if (
+                    resolved == entry.resolved
+                    and (info.st_dev, info.st_ino) == (entry.device, entry.number)
+                    and (entry.parent is None or entry.link == is_symlink_or_junction(entry.path))
+                ):
+                    return
+            except (OSError, RuntimeError):
+                pass
+        self._replace(entry)
+
+    def _relist(self, folder: _Entry) -> None:
+        """Reconcile names in one affected parent without descending into unchanged subtrees."""
+        if not folder.active or not folder.directory:
+            return
+        self.work.listings += 1
+        try:
+            names = NtfsJournal.children(folder.path)
+        except OSError:
+            self._replace(folder)
+            return
+        self.work.listed_names += len(names)
+        for name, child in list(folder.children.items()):
+            if name not in names or (not child.link and names[name][0] != child.number):
+                self._remove(child)
+        for name in names.keys() - folder.children.keys():
+            attributes = names[name][1]
+            directory = None if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT else bool(attributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+            self._add(folder.root, folder, folder.path / name, directory_hint=directory)
+
+    def _read_changes(self) -> tuple[set[_Entry], set[_Entry], set[_Entry]]:
+        # Freeze each volume interval against the identities in the previous index.
+        check = self._check.copy()
+        self.work.rechecks = len(check)
+        parents: set[_Entry] = set()
+        scans: set[_Entry] = set()
+        for volume in self._volumes.values():
+            if volume.journal is None:
+                scans.update(volume.boundaries)
+                self.work.recovery = "unsupported storage"
+                continue
+            changes = volume.journal.read(volume.references.keys())
+            acknowledged, volume.acknowledged = volume.acknowledged, {}
+            self.work.records += changes.records
+            self.work.journal_bytes += changes.distance
+            if changes.recovery:
+                self.work.recovery = changes.recovery
+                scans.update(volume.boundaries)
+                continue
+            for number in changes.files:
+                check.update(volume.references[number])
+            for number, position in changes.writes.items():
+                for entry in volume.references[number]:
+                    if entry.source is None:
+                        continue
+                    key = os.path.normcase(str(entry.resolved))
+                    if position >= acknowledged.get(key, 0):
+                        self._writes.add(key)
+            for number in changes.directories:
+                parents.update(volume.references[number])
+
+        return scans, check, parents
+
+    def _collect(self) -> None:
+        scans, check, parents = self._read_changes()
+        # repair a gap against the old view. Other volumes keep their cursors.
+        missing, self._missing = self._missing, set()
+        for entry in sorted(scans | check | parents, key=lambda item: len(item.path.parts)):
+            if not entry.active:
+                continue
+            if entry.link:
+                self.work.links += 1
+            if entry in scans:
+                self.work.scans += 1
+                self._replace(entry)
+            else:
+                if entry in check:
+                    self._refresh(entry)
+                if entry in parents:
+                    self._relist(entry)
+        for parent, path in missing:
+            if parent is None:
+                self._add(self._roots[path], None, path)
+            elif parent.active and path.name not in parent.children:
+                self._add(parent.root, parent, path)
+
+    def _close_unused_volumes(self) -> None:
+        for device, volume in tuple(self._volumes.items()):
+            if not volume.references:
+                if volume.journal is not None:
+                    volume.journal.close()
+                del self._volumes[device]
+
+    def _seed(self, roots: dict[Path, _Root], servers: Sequence[SolidLanguageServer]) -> None:
+        # Capture pending writes before rebuilding. Keep the sampled cursors for saves during the walk.
+        self._read_changes()
+        for device, volume in tuple(self._volumes.items()):
+            if volume.journal is None:
+                del self._volumes[device]
+            else:
+                volume.references.clear()
+                volume.boundaries.clear()
+        self._clear_entries()
+        self._match_shebang = any(s.get_source_fn_matcher().shebang_interpreters for s in servers if hasattr(s, "get_source_fn_matcher"))
+        self._dirty.update(self._baseline)
+        self._roots = roots
+        self._trusted = self._project.is_trusted()
+        for root in roots.values():
+            self.work.scans += 1
+            self._add(root, None, root.path)
+
+    def _commit(
+        self, servers: Sequence[SolidLanguageServer], *, acknowledge: bool = False
+    ) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
+        updates: dict[str, _TrackedSourceFile | None] = {}
+        for key in self._dirty:
+            previous = self._baseline.get(key)
+            current = None
+            for candidate in self._candidates.get(key, ()):
+                source = candidate.source
+                if source is not None and self._notifier._should_prefer_tracked_candidate(current, source):
+                    current = source
+            if not acknowledge:
+                if any(self._notifier.is_reserved(s, item) for s in servers for item in (current, previous) if item is not None):
+                    self.work.reserved += 1
+                    continue
+                diff = self._notifier.compare_entries(previous, current)
+                if not diff and current and previous and key in self._writes:
+                    diff = [(replace(current, reload=True), FileChangeType.Changed)]
+                events.extend(diff)
+            updates[key] = current
+
+        self._notifier.record_changes(events, servers)
+        for key, current in updates.items():
+            self._writes.discard(key)
+            if current is None:
+                self._baseline.pop(key, None)
+            else:
+                self._baseline[key] = current
+            self._dirty.remove(key)
+        return events
+
+    def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        self.work = SyncWork()
+        roots = self._configured_roots(configured_servers)
+        with configured_language_servers_context(configured_servers):
+            try:
+                if not self._initialized or self._reset or roots != self._roots or self._trusted != self._project.is_trusted():
+                    self._seed(roots, configured_servers)
+                else:
+                    self._collect()
+                self._close_unused_volumes()
+                events = self._commit(configured_servers, acknowledge=not self._initialized)
+                self._initialized = True
+                self._reset = False
+                return events
+            except BaseException:
+                # a cancelled pass may have consumed records without committing its results.
+                self._reset = True
+                raise
+
+    def update_paths(
+        self,
+        paths: Sequence[Path | str],
+        servers: Sequence[SolidLanguageServer],
+        observations: Sequence[tuple[_TrackedSourceFile, FileChangeType]] = (),
+    ) -> None:
+        """Acknowledge only the paths included in an explicit edit. Leave the journal cursor alone."""
+        if not self._initialized:
+            return
+        pending, self._dirty = self._dirty, set()
+        boundaries = {dev: v.journal.boundary() for dev, v in self._volumes.items() if v.journal}
+        acknowledged: set[str] = set()
+        case_cache: dict[str, set[str]] = {}
+        with configured_language_servers_context(servers):
+            try:
+                for path in sorted(map(Path, paths), key=lambda item: len(item.parts)):
+                    acknowledged.add(os.path.normcase(str(path.resolve())))
+                    for entry in list(self._paths.get(path, ())):
+                        if entry.active:
+                            # An edit may name Main.py as main.py on a case-insensitive volume.
+                            if str(path) != str(entry.path) and self._notifier._exact_case_lexists(entry.path, _dir_cache=case_cache):
+                                path = entry.path
+                            acknowledged.add(os.path.normcase(str(entry.resolved)))
+                            self._remove(entry)
+                    for ancestor in path.parents:
+                        if ancestor in self._paths:
+                            for parent in list(self._paths[ancestor]):
+                                child = ancestor / path.relative_to(ancestor).parts[0]
+                                if (
+                                    parent.directory
+                                    and child.name not in parent.children
+                                    and self._notifier._exact_case_lexists(child, _dir_cache=case_cache)
+                                ):
+                                    self._add(parent.root, parent, child)
+                            break
+
+                # refresh the winning path even when the edit used another alias
+                for key in acknowledged:
+                    for candidate in tuple(self._candidates.get(key, ())):
+                        if candidate.active and (
+                            candidate.path != candidate.resolved or key not in self._dirty or len(self._candidates[key]) > 1
+                        ):
+                            self._refresh(candidate)
+
+                # a new parent may also contain files created by an independent writer
+                pending.update(self._dirty - acknowledged)
+                self._dirty.intersection_update(acknowledged)
+                for key in self._dirty:
+                    for candidate in self._candidates.get(key, ()):
+                        volume_key = NtfsJournal.volume_key(candidate.resolved, candidate.device)
+                        if volume_key in boundaries:
+                            self._volumes[volume_key].acknowledged[key] = boundaries[volume_key]
+                self._commit(servers, acknowledge=True)
+                pending.update(self._retain_reported_versions(self._baseline, observations))
+            except BaseException:
+                self._reset = True
+                raise
+            finally:
+                self._dirty.update(pending)

@@ -61,18 +61,28 @@ For detailed information on the parameters and possible settings, see the
 (ls-file-system-sync)=
 #### Notifying Language Servers of File Changes
 
-With the LSP backend, Serena normally scans the project's source files before symbolic operations and notifies
-the language server of changes made outside Serena. This keeps the server's index up to date after edits by
-another editor or agent, Git operations, and build steps.
+With the LSP backend, Serena checks for external changes before a symbolic operation. This includes edits
+from an editor, another agent, Git or a build. A save that finishes before the check is visible to that
+operation if the scan can detect it. A save that overlaps the check can appear in the next operation.
+Serena does not wait for writers to stop.
 
-You can set `ls_file_system_sync_strategy` globally in `serena_config.yml` or per project in `project.yml` or
-the untracked `project.local.yml`. The project setting takes precedence over the global setting. Serena logs a
-warning for an invalid value and treats it as unset. If neither setting provides a valid strategy, Serena uses
-the recommended strategy, currently `full`.
+Set `ls_file_system_sync_strategy` in `serena_config.yml` or override it in `project.yml` or the untracked
+`project.local.yml`. Serena logs a warning for an invalid value and treats it as unset.
 
-If files in your checkout only change through Serena, you can set the strategy to `none` to skip the scan.
-With this setting, the language server may return stale results after external changes until you restart
-or refresh it.
+* **`auto` (default)** uses the existing NTFS change journal on local Windows drives when your account can
+  read it. Serena never creates or changes the journal or requests administrator rights. After the initial
+  scan, Serena checks changed paths, roots, trusted links and files that may still be open. It scans
+  unsupported roots and linked folders on each check. It rescans the affected volume's workspace paths
+  if records expire or too many changes accumulate. Other operating systems use `full`.
+* **`full`** scans all project sources and additional workspace folders before each operation.
+  Use this setting to force traversal when diagnosing synchronization problems.
+* **`none`** reports only edits made through Serena. External changes can leave language server results
+  stale until you refresh or restart the server.
+
+Both scan modes compare file size, modification time and file identity. A rewrite that preserves all
+three can escape a scan. On NTFS, `auto` also uses reported data writes when available. If Serena cannot
+read a directory during incremental recovery, it reports the error and keeps the last complete baseline.
+The next operation retries the scan.
 
 (agent-interfaces)=
 #### Agent Interfaces
