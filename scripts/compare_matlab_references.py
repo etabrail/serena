@@ -7,6 +7,7 @@ import csv
 import gc
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -288,6 +289,10 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         workload["sweep"] = 1
     if args.stream:
         names = stream_names(args.stream)
+        visit_order = list(range(args.stream))
+        if args.shuffle_seed is not None:
+            random.Random(args.shuffle_seed).shuffle(visit_order)
+            workload["shuffle_seed"] = args.shuffle_seed
         workload["targets"] = args.stream
         workload["target"] = ""
     if args.mixed:
@@ -366,7 +371,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         query = (0, 1, 2, 3, 3, 2, 1, 0)[i % 8]
                         workload["callers"] = query + 1
                     elif args.stream:
-                        query = i % args.stream
+                        query = visit_order[i % args.stream]
                         workload["target"] = names[query]
                     else:
                         query = i % 2 if args.alternate else 0
@@ -375,7 +380,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         sample = json.loads(reply.readline())
                         result = reply.readline()
                         assert result and references.setdefault(query, result) == result, (label, i)
-                        if i >= 0:
+                        if i >= 0 or args.include_warmups:
                             order = slot + 1 if args.fresh else session if separate_sessions else position
                             writer.writerow([*workload.values(), i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]])
                     output.flush()
@@ -401,7 +406,9 @@ def main() -> None:
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
-    parser.add_argument("--warmups", type=int, default=4, help="Number of untimed requests per worker")
+    parser.add_argument("--shuffle-seed", type=int, help="Shuffle the stream visit order with a fixed seed")
+    parser.add_argument("--include-warmups", action="store_true", help="Include warmups with nonpositive round numbers")
+    parser.add_argument("--warmups", type=int, default=4, help="Number of warmup requests per worker")
     parser.add_argument("--fresh", action="store_true", help="Start one worker per query with no warmups, rotating launch order")
     parser.add_argument("--after-index", action="store_true", help="Wait for a workspace symbol query before the first live reference")
     parser.add_argument("--rounds", type=int, default=24)

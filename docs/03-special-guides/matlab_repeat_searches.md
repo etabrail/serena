@@ -5,6 +5,10 @@ pass** and **13.0% across four repeat passes**. First visits fell
 11.2%. Sharing the directory prefix saved 25.5% of traced memory
 for 4,096 sibling files. It saved 1.6% for 4,096 separate packages.
 
+The [next study](matlab_sparse_searches.md) measures first-visit
+p95 with one caller. It also tests separate package directories
+and nested packages with distinct filenames.
+
 ## Did the previous regression reproduce?
 
 The [previous study](matlab_reference_stream.md) measured a rise

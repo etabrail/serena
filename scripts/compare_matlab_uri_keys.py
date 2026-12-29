@@ -36,9 +36,18 @@ def package_uris(count: int) -> list[str]:
     return [(Path.cwd() / f"+group{j:04}" / "calc.m").as_uri() for j in range(count)]
 
 
-def retained_bytes(table: type[MatlabSourceTable], *, packages: bool = False) -> int:
+def nested_uris(count: int) -> list[str]:
+    """Use distinct mixed-case filenames below nested packages and an escaped project folder."""
+    root = Path.cwd() / "Model \u00e9" / "+Tools"
+    return [(root / f"+Group{j:04}" / f"Calc{j:04}.m").as_uri() for j in range(count)]
+
+
+def retained_bytes(table: type[MatlabSourceTable], *, packages: bool = False, nested: bool = False) -> int:
     """Measure retained conversion allocations, including references to input strings."""
-    uris = package_uris(4096) if packages else file_uris(4096, "memory")
+    if nested:
+        uris = nested_uris(4096)
+    else:
+        uris = package_uris(4096) if packages else file_uris(4096, "memory")
     gc.collect()
     tracemalloc.start()
     for source in uris:
@@ -64,20 +73,31 @@ def main() -> None:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(["files", "mode", "round", "first", "base_ms", "new_ms"])
         cases = [(n, "repeat") for n in (32, 128, 256, 512, 1024, 4096, 4352)]
-        for count, mode in [*cases, (256, "fresh"), (1024, "packages"), (4096, "packages")]:
+        cases.extend([(256, "fresh"), (1024, "packages"), (4096, "packages"), (4352, "packages"), (4096, "nested")])
+        cases.extend((4096, mode) for mode in ("repeat_paths", "packages_paths", "nested_paths"))
+        for count, mode in cases:
+            layout = mode.removesuffix("_paths")
             for i in range(-3, 25):
-                if mode == "packages":
+                if layout == "packages":
                     uris = package_uris(count)
+                elif layout == "nested":
+                    uris = nested_uris(count)
                 else:
-                    uris = file_uris(count, f"{mode}{count}_{i if mode == 'fresh' else 0}")
+                    uris = file_uris(count, f"{layout}{count}_{i if layout == 'fresh' else 0}")
                 samples = {}
-                keys = {}
+                results = {}
                 for name, table in tables:
-                    lookup = table.checked_file_key
-                    start = perf_counter_ns()
-                    keys[name] = [lookup(uri) for uri in uris]
+                    if mode.endswith("_paths"):
+                        # include case-preserving path reconstruction during source decoding
+                        location = table._checked_location
+                        start = perf_counter_ns()
+                        results[name] = [location(uri).path for uri in uris]
+                    else:
+                        lookup = table.checked_file_key
+                        start = perf_counter_ns()
+                        results[name] = [lookup(uri) for uri in uris]
                     samples[name] = (perf_counter_ns() - start) / 1e6
-                assert keys["base"] == keys["new"]
+                assert results["base"] == results["new"]
                 writer.writerow([count, mode, i, tables[0][0], samples["base"], samples["new"]])
                 tables.reverse()
 

@@ -42,11 +42,22 @@ class _SourceLocation:
     prefix: str
     authority: str
     key: str
-    name: str = ""
+    # None means the comparison key already has the original suffix spelling.
+    suffix: str | None = ""
 
     @property
     def path(self) -> str:
-        return self.prefix + self.name
+        suffix = self.suffix if self.suffix is not None else self.key[len(self.prefix) :]
+        return self.prefix + suffix
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceFolder:
+    """A checked Windows folder split at its first trailing package component."""
+
+    root: str
+    key: str
+    packages: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +74,7 @@ class MatlabSourceTable:
 
     _DRIVE_URI = re.compile(r"^file:///[A-Za-z](?::|%3[aA])/")
     _M_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\.m")
+    _PACKAGE = re.compile(r"(?:\+|%2[bB])([A-Za-z][A-Za-z0-9_]*)")
     _OPEN_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
     _CLOSED_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
 
@@ -95,15 +107,25 @@ class MatlabSourceTable:
             parent, _, name = uri.rpartition("/")
             if MatlabSourceTable._M_FILE.fullmatch(name):
                 folder = MatlabSourceTable._folder_prefix(parent)
-                return _SourceLocation(folder.path, folder.authority, folder.key + os.path.normcase(name), name)
+                key = folder.key + os.path.normcase(name)
+                suffix = folder.packages + name
+                spelling = None if key[len(folder.root) :] == suffix else suffix
+                return _SourceLocation(folder.root, "", key, spelling)
         return MatlabSourceTable._parse_location(uri)
 
     @staticmethod
     @lru_cache(maxsize=64)
-    def _folder_prefix(parent: str) -> _SourceLocation:
+    def _folder_prefix(parent: str) -> _SourceFolder:
         """Return a checked lexical directory with one trailing separator."""
+        root, _, package = parent.rpartition("/")
+        match = MatlabSourceTable._PACKAGE.fullmatch(package)
+        if match:
+            folder = MatlabSourceTable._folder_prefix(root)
+            suffix = f"+{match[1]}\\"
+            return _SourceFolder(folder.root, folder.key + os.path.normcase(suffix), folder.packages + suffix)
+
         folder = MatlabSourceTable._parse_location(parent + "/")
-        return _SourceLocation(os.path.join(folder.path, ""), folder.authority, os.path.join(folder.key, ""))
+        return _SourceFolder(os.path.join(folder.path, ""), os.path.join(folder.key, ""))
 
     @classmethod
     def _parse_location(cls, uri: str) -> _SourceLocation:
