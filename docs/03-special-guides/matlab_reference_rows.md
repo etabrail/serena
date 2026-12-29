@@ -1,5 +1,77 @@
 # MATLAB reference entity rows
 
+With 128 caller files in MATLAB R2026b, the final pair cut median
+repeat latency **13.3%**, from **12.252 to 10.628 ms**. It won 259
+of 288 repeat rounds. First visits to a name took 8.7% less time.
+With only one caller, first visits took 0.094 ms longer. Choose the
+workload closest to your project when estimating the benefit.
+
+## Final comparison
+
+Compare server `9983ce3` and Serena `bb10a5aa` with server `60998c4`
+and Serena `3de3fe5b`. Each cell shows baseline / updated times in ms.
+The table pools individual requests across launches. RPC and client
+medians need not sum to the total median.
+See the [final requests](../_static/matlab-entity-validation.csv)
+and the [exploratory requests](../_static/matlab-entity-searches.csv).
+
+| Workload | Phase | Median | p95 | RPC median | Client median | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Live 128 | First | 19.513 / 17.819 | 27.524 / 25.591 | 12.329 / 11.973 | 7.038 / 5.959 | 108/128 |
+| Live 128 | Repeat | 12.252 / 10.628 | 15.191 / 12.926 | 5.570 / 5.105 | 6.523 / 5.380 | 259/288 |
+| Indexed 128 | First | 9.274 / 8.657 | 12.866 / 11.980 | 4.361 / 4.113 | 4.843 / 4.297 | 85/128 |
+| Indexed 128 | Repeat | 10.716 / 9.253 | 13.445 / 11.380 | 4.354 / 4.173 | 6.251 / 5.142 | 185/288 |
+| Indexed 256 | First | 16.272 / 13.357 | 25.112 / 19.594 | 7.863 / 6.624 | 7.998 / 6.291 | 55/64 |
+| Indexed 256 | Repeat | 17.851 / 15.061 | 20.173 / 17.928 | 8.058 / 6.957 | 9.529 / 7.858 | 128/144 |
+| One caller | First | 1.986 / 2.080 | 2.756 / 2.722 | 1.093 / 1.184 | 0.883 / 0.869 | 33/64 |
+| One caller | Repeat | 1.794 / 1.791 | 2.759 / 2.792 | 0.964 / 0.980 | 0.829 / 0.818 | 73/144 |
+| 2,048 sites | Repeat | 9.593 / 8.801 | 15.212 / 15.478 | 6.098 / 5.808 | 3.265 / 3.080 | 56/96 |
+
+We ran the live and indexed 128-caller cases twice more because the first
+two live launches improved repeat time by 17.7%, while the indexed
+median rose 1.7%. The second pair improved these medians by 11.7% and
+13.1%. All four live sessions per build contribute to the table. The
+live repeat medians by launch were 13.173 / 10.917, 10.837 / 9.618,
+11.943 / 10.762 and 12.181 / 10.638 ms. Results depend on the session.
+For the dense case, the median fell 8.3% while p95 rose 0.266 ms.
+
+### Repeat the final comparison
+
+Use the four checkouts and interpreter described below. Build both
+servers with `npm.cmd run package` in their respective directories.
+Run from the parent directory. Each live worker starts its own MATLAB
+session. Rotate the first request between workers each round.
+
+```powershell
+$driver = 'client/scripts/compare_matlab_references.py'
+$base = @('--pair','base','client-base','server-base')
+$new = @('--pair','new','client','server')
+$work = @('--files',128,'--callers',128,'--stream',36,'--rounds',104,'--include-warmups')
+$live = @('--matlab','C:\Program Files\MATLAB\R2026b','--interleave-live')
+python $driver @base @new @work @live --output liveA.csv
+python $driver @new @base @work @live --output liveB.csv
+python $driver @new @base @work @live --output liveC.csv
+python $driver @base @new @work @live --output liveD.csv
+```
+
+Omit `@live` for the indexed 128-caller runs (`narrow`). For the other
+cases use orders A and B. For `wide` use 256 callers with the shuffled
+order and varied columns below. For `few` keep 128 files and set
+`--callers 1 --spread`. For `dense` replace the work arguments with
+`--files 64 --callers 32 --sites 64 --rounds 48 --include-warmups`.
+The 2,048 sites in that case belong to 32 callers.
+
+All 1,400 final pairs, including warmups, returned equal results.
+A separate run paired both clients with both servers in all four
+combinations. The driver compared 16 replies per combination using
+32 files, 16 callers, two sites per name and eight names. All agreed.
+The Serena MATLAB selection had 1,154 passes and three skips. Two
+safe-delete cases did not apply. The third skip concerned Scala. Five
+additional live tests passed for references, edits, diagnostics,
+synchronization and test impact.
+
+## Exploratory results
+
 A reference search can reach hundreds of files with one call in each.
 Many searches return the same physical owners with different call sites.
 With 256 callers, sending flat records and reusing decoded metadata cut
