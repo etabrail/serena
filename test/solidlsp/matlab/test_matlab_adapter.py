@@ -1995,6 +1995,24 @@ def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_
             nav.resolve_references(bound)
 
 
+def test_matlab_source_table_preserves_spelling_and_keys_across_folders(tmp_path: pathlib.Path) -> None:
+    from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+
+    root = tmp_path / "Model \u00e9"
+    files = [root / "+package" / "MixedCase.m", root / "+package" / "Next.m", root / "Next.m", root / "other name.m"]
+    records = [_v6_closed_source(file) for file in files]
+    if os.name == "nt":
+        for record in records:
+            record["uri"] = record["uri"].replace(tmp_path.drive, tmp_path.drive.replace(":", "%3A"))
+
+    for _ in range(2):
+        table = MatlabSourceTable(records, "matlab/referencesWithStatus")
+        for file, record in zip(files, records, strict=True):
+            uri = record["uri"]
+            assert table.record(uri).path == str(file)
+            assert MatlabSourceTable.checked_file_key(uri) == os.path.normcase(str(file))
+
+
 def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: pathlib.Path) -> None:
     """Keep wire order and apply file-level ignores and existence checks on each query."""
     import pathspec

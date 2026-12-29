@@ -14,6 +14,9 @@ The baseline used Serena `31a74b09` and server `f3fb699`.
 The update used this Serena revision and server `cf14329`.
 Both pairs used protocol 56.
 
+The [follow-up](matlab_repeat_searches.md) repeats the 32-caller
+comparison and measures the cost of storing URI keys.
+
 ## Live results
 
 The driver alternated which worker went first every round. It
@@ -139,12 +142,14 @@ Each time covers the entire list of keys.
 
 Fresh keys cost 5.3% more at the median. Cycling through more
 than 4,096 names in the same order evicts the previous keys before
-reuse. This cost 3.6% more. A separate `tracemalloc` pass over
-4,096 distinct URIs retained 1,050,673 bytes for the baseline and
-6,532,432 for the update after collection. This includes Python
-allocations during conversion. It depends on path length and
-excludes process memory outside the tracer. We kept the combined
-cache for repeated requests over the same files.
+reuse. This cost 3.6% more. We kept the combined cache for
+repeated requests over the same files.
+
+**Memory correction.** The original 1,050,673 and 6,532,432 byte
+readings included test path construction. Python could grow its
+interned string table during the second measurement. Use the
+[isolated measurements](matlab_repeat_searches.md#retained-memory)
+to compare the cache designs.
 
 ## Reproduce the study
 

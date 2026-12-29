@@ -31,12 +31,19 @@ def file_uris(count: int, group: str) -> list[str]:
     return [(folder / f"caller{i:04}.m").as_uri() for i in range(count)]
 
 
-def retained_bytes(table: type[MatlabSourceTable]) -> int:
-    """Measure allocations retained after one pass through 4,096 unique URIs."""
+def package_uris(count: int) -> list[str]:
+    """Generate one file per package to measure reuse without shared directories."""
+    return [(Path.cwd() / f"+group{j:04}" / "calc.m").as_uri() for j in range(count)]
+
+
+def retained_bytes(table: type[MatlabSourceTable], *, packages: bool = False) -> int:
+    """Measure retained conversion allocations, including references to input strings."""
+    uris = package_uris(4096) if packages else file_uris(4096, "memory")
     gc.collect()
     tracemalloc.start()
-    for uri in file_uris(4096, "memory"):
-        table.checked_file_key(uri)
+    for source in uris:
+        # create a new string under the tracer without measuring fixture construction
+        table.checked_file_key(source.encode("ascii").decode("ascii"))
     gc.collect()
     used, _ = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -56,9 +63,13 @@ def main() -> None:
     with args.output.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, lineterminator="\n")
         writer.writerow(["files", "mode", "round", "first", "base_ms", "new_ms"])
-        for count, mode in [(32, "repeat"), (128, "repeat"), (256, "repeat"), (256, "fresh"), (4352, "repeat")]:
+        cases = [(n, "repeat") for n in (32, 128, 256, 512, 1024, 4096, 4352)]
+        for count, mode in [*cases, (256, "fresh"), (1024, "packages"), (4096, "packages")]:
             for i in range(-3, 25):
-                uris = file_uris(count, f"{mode}{count}_{i if mode == 'fresh' else 0}")
+                if mode == "packages":
+                    uris = package_uris(count)
+                else:
+                    uris = file_uris(count, f"{mode}{count}_{i if mode == 'fresh' else 0}")
                 samples = {}
                 keys = {}
                 for name, table in tables:

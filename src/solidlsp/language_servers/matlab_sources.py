@@ -39,9 +39,14 @@ _T = TypeVar("_T")
 class _SourceLocation:
     """Lexical file identity independent of admission and revision evidence."""
 
-    path: str
+    prefix: str
     authority: str
     key: str
+    name: str = ""
+
+    @property
+    def path(self) -> str:
+        return self.prefix + self.name
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +62,7 @@ class MatlabSourceTable:
     """Bind the source records of one response to unique admitted files."""
 
     _DRIVE_URI = re.compile(r"^file:///[A-Za-z](?::|%3[aA])/")
+    _M_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\.m")
     _OPEN_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
     _CLOSED_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
 
@@ -81,10 +87,23 @@ class MatlabSourceTable:
             return cls._parse_location(uri)
         return cls._absolute_location(uri)
 
-    @classmethod
+    @staticmethod
     @lru_cache(maxsize=4096)
-    def _absolute_location(cls, uri: str) -> _SourceLocation:
-        return cls._parse_location(uri)
+    def _absolute_location(uri: str) -> _SourceLocation:
+        # reuse the decoded folder for ordinary M-files on an absolute Windows drive
+        if os.name == "nt":
+            parent, _, name = uri.rpartition("/")
+            if MatlabSourceTable._M_FILE.fullmatch(name):
+                folder = MatlabSourceTable._folder_prefix(parent)
+                return _SourceLocation(folder.path, folder.authority, folder.key + os.path.normcase(name), name)
+        return MatlabSourceTable._parse_location(uri)
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def _folder_prefix(parent: str) -> _SourceLocation:
+        """Return a checked lexical directory with one trailing separator."""
+        folder = MatlabSourceTable._parse_location(parent + "/")
+        return _SourceLocation(os.path.join(folder.path, ""), folder.authority, os.path.join(folder.key, ""))
 
     @classmethod
     def _parse_location(cls, uri: str) -> _SourceLocation:
