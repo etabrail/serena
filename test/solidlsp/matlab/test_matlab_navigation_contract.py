@@ -499,20 +499,28 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         )
         assert result["outcome"] == "analyzed"
         assert result["limitations"] == []
+        compact = ls.get_server_capabilities()["experimental"].get("matlabReferenceRuns") is True
+        records, ranges = ("runs", "spans") if compact else ("sites", "span")
         for group in result["files"]:
+            assert set(group) == {"revision", "entities", records}
             entity_ids = {entity["id"] for entity in group["entities"]}
-            for run in group["runs"]:
-                assert set(run) == {"spans", "role", "ownerId"}
-                assert run["ownerId"] in entity_ids
-                assert run["role"] == "identifier"
-        (caller_run,) = result["files"][1]["runs"]
-        assert caller_run["spans"] == [coord for line in range(1, len(calls) + 1) for coord in (line, 8, line, 14)]
+            for record in group[records]:
+                assert set(record) == {ranges, "role", "ownerId"}
+                assert record["ownerId"] in entity_ids
+                assert record["role"] == "identifier"
+        if compact:
+            (caller_run,) = result["files"][1]["runs"]
+            assert caller_run["spans"] == [coord for line in range(1, len(calls) + 1) for coord in (line, 8, line, 14)]
+        else:
+            assert [site["span"] for site in result["files"][1]["sites"]] == [
+                {"start": {"line": line, "character": 8}, "end": {"line": line, "character": 14}} for line in range(1, len(calls) + 1)
+            ]
         assert result["failedFiles"] == []
         assert result["skippedFiles"] == []
         assert result["unresolvedCandidates"] == []
-        assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f["runs"])) for f in result["files"]] == [
+        assert [(PathUtils.uri_to_path(f["revision"]["uri"]), len(f[records])) for f in result["files"]] == [
             (str(root / "callee.m"), 0),
-            (str(root / "caller.m"), 1),
+            (str(root / "caller.m"), 1 if compact else len(calls)),
             (str(root / "run_demo.m"), 2),
         ]
 

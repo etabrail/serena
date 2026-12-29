@@ -14,6 +14,8 @@ with the previous v56 peer.
 
 See the [results for 1,830 requests](../_static/matlab-reference-tail-summary.csv)
 and the [server trials](https://github.com/etabrail/MATLAB-language-server/blob/main/docs/reference-runs.md).
+The [1,382 individual samples](../_static/matlab-reference-tail.csv)
+cover all trials except `isolate`, `beyond` and `short`.
 All timings below are in milliseconds. We use inclusive percentiles.
 
 ## Live MATLAB

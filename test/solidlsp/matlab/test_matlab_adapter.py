@@ -1987,9 +1987,18 @@ def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_
         (name, line, "ambiguous_callable") for name in ("first.m", "second.m") for line in (0, 1)
     ]
 
-    # check the negotiated format and range contract before project filtering
+    # check the negotiated format and file-local owner before project filtering
     run = groups[1]["runs"][0]
-    for spans in ([], [0, 0, 0], [False, 0, 0, 3, 1, 0, 1, 3], [1, 0, 0, 3], [0, 0, 0, 3, 0, 0, 0, 3]):
+    groups[0]["sites"] = groups[0].pop("runs")
+    with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
+        nav.resolve_references(bound)
+    groups[0]["runs"] = groups[0].pop("sites")
+    groups[1]["runs"] = [{"spans": run["spans"], "role": "identifier", "ownerId": "e0"}]
+    with pytest.raises(SolidLSPException, match="same file group"):
+        nav.resolve_references(bound)
+
+    # reject invalid coordinates even when a valid run with equal Python values is already cached
+    for spans in ([], [0, 0, 0], [False, 0, 0, 3, 1, 0, 1, 3], [-1, 0, 0, 3], [1, 0, 0, 3], [0, 0, 0, 3, 0, 0, 0, 3]):
         groups[1]["runs"] = [{**run, "spans": spans}]
         with pytest.raises(SolidLSPException, match="Invalid matlab/referencesWithStatus response"):
             nav.resolve_references(bound)
@@ -8843,8 +8852,8 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
         assert session.version == MATLAB_ANALYSIS_PROTOCOL_VERSION
-        assert session.reference_runs
-        assert init_res["capabilities"]["experimental"] == serena_client_caps["experimental"]
+        expected = {"matlabAnalysisProtocol": {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}}
+        assert init_res["capabilities"]["experimental"] == (serena_client_caps["experimental"] if session.reference_runs else expected)
 
         query_res = srv_ok.send_request(
             "matlab/querySymbols",
