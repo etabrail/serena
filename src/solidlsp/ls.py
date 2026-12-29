@@ -2160,7 +2160,11 @@ class SolidLanguageServer(ABC):
             if not fn_matcher.is_relevant_file(project_entry.get_abs_path()):
                 return True
 
-        return match_path(relative_path, self.get_ignore_spec(), root_path=effective_root, is_dir=project_entry.is_dir())
+        # apply configured path patterns after the directory and extension rules
+        ignore_spec = self.get_ignore_spec()
+        if not ignore_spec.patterns:
+            return False
+        return match_path(relative_path, ignore_spec, root_path=effective_root, is_dir=project_entry.is_dir())
 
     @contextmanager
     def start_server_context(self) -> Iterator["SolidLanguageServer"]:

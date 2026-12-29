@@ -101,6 +101,7 @@ def run_worker(
     sweep: bool = False,
     cold: str = "reuse",
     stream: int = 0,
+    ignored_paths: list[str] | None = None,
 ) -> None:
     """Measure requests through one server instance."""
     import solidlsp
@@ -130,7 +131,8 @@ def run_worker(
                 project_data_path=str(data / "data"),
                 ls_specific_settings={LanguageServerId.MATLAB: {"server_script": str(server / "out/index.js"), "matlab_path": matlab}},
             )
-            ls = MatlabLanguageServer(LanguageServerConfig(ls_id=LanguageServerId.MATLAB, is_project_trusted=trusted), str(root), settings)
+            config = LanguageServerConfig(ls_id=LanguageServerId.MATLAB, is_project_trusted=trusted, ignored_paths=ignored_paths or [])
+            ls = MatlabLanguageServer(config, str(root), settings)
         else:
             from test.solidlsp.matlab.contract_stdio import PairedMatlabServer
 
@@ -152,7 +154,7 @@ def run_worker(
                 "pathMap": {f.stem: f.as_uri() for f in root.glob("*.m")},
             }
             launcher = peer.write_launcher(data, fixture)
-            ls = launcher.create_language_server(root, is_project_trusted=trusted)
+            ls = launcher.create_language_server(root, is_project_trusted=trusted, ignored_paths=ignored_paths)
 
         try:
             started = perf_counter_ns()
@@ -295,6 +297,8 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
             workload["shuffle_seed"] = args.shuffle_seed
         workload["targets"] = args.stream
         workload["target"] = ""
+    if args.ignore:
+        workload["ignored_paths"] = json.dumps(args.ignore)
     if args.mixed:
         workload["mixed"] = 1
     if args.spread:
@@ -354,6 +358,7 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "sweep" if args.sweep else "fixed",
                         "indexed" if args.after_index else "fresh" if args.fresh else "reuse",
                         str(args.stream),
+                        *args.ignore,
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
@@ -403,6 +408,7 @@ def main() -> None:
     operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
     operation.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
+    parser.add_argument("--ignore", action="append", default=[], metavar="PATTERN", help="Apply a client ignore pattern to the fixture")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
@@ -442,6 +448,7 @@ if __name__ == "__main__":
             sys.argv[14] == "sweep",
             sys.argv[15],
             int(sys.argv[16]),
+            sys.argv[17:],
         )
     else:
         main()

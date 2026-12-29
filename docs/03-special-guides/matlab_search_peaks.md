@@ -15,6 +15,9 @@ smaller groups, the rejected MATLAB shortcut and the sibling
 lookup trial. The [previous study](matlab_sparse_searches.md)
 covers the original p95 and package memory gains.
 
+See the [owner and filter trials](matlab_owner_searches.md)
+for repeated searches across the same caller files.
+
 ## Does the 2.4% regression repeat?
 
 The earlier 128-caller comparison went from 24.617 to 25.208 ms
