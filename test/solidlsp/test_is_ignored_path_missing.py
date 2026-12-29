@@ -11,6 +11,7 @@ No language markers: these use a local test double and run in catch-all.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pathspec
@@ -45,6 +46,22 @@ class _IgnoredPathServer(SolidLanguageServer):
 
     def _create_base_initialize_params(self) -> dict[str, object]:
         raise AssertionError("The test double must not build initialize params")
+
+
+def test_directory_entries_keep_file_filters_and_nested_directory_rules(tmp_path: Path) -> None:
+    ls = _IgnoredPathServer(tmp_path, LanguageServerId.PYTHON, ignored_dirnames=("generated",), ignore_lines=("hidden.py",))
+    for name in ("visible.py", "hidden.py", "unsupported.pyc"):
+        (tmp_path / name).touch()
+    folder = tmp_path / "generated"
+    folder.mkdir()
+    (folder / "visible.py").touch()
+
+    with os.scandir(tmp_path) as entries:
+        ignored = {entry.name: ls.is_ignored_path(entry.name, dir_entry=entry) for entry in entries}
+    assert ignored == {"visible.py": False, "hidden.py": True, "unsupported.pyc": True, "generated": True}
+    with os.scandir(folder) as entries:
+        entry = next(entries)
+        assert ls.is_ignored_path(os.path.join(folder.name, entry.name), dir_entry=entry)
 
 
 def test_missing_lombok_class_under_target_is_ignored_not_raised(tmp_path: Path) -> None:

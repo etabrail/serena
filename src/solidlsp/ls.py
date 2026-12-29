@@ -2142,11 +2142,11 @@ class SolidLanguageServer(ABC):
         # determine whether the path is a file
         is_file = project_entry.is_file()
 
-        # check each directory component against always-ignored dirnames
-        if check_path_for_ignored_dirnames:
+        # check always-ignored directory names only when a path can contain a directory
+        if check_path_for_ignored_dirnames and not (is_file and dir_entry is not None and relative_path == dir_entry.name):
             rel_path_obj = project_entry.get_rel_path_obj()
             dir_parts = rel_path_obj.parts
-            if project_entry.is_file():
+            if is_file:
                 dir_parts = dir_parts[:-1]
             for part in dir_parts:
                 if not part:  # Skip empty parts (e.g., from leading '/')

@@ -13,6 +13,9 @@ The server report compares grouping by directory with grouping
 by names in a caller scope. The [previous measurements](matlab_repeat_searches.md)
 cover the original first-search and repeat gains.
 
+The [follow-up](matlab_search_peaks.md) measures single-caller
+maxima and checks the 128-caller regression.
+
 ## Live searches
 
 For a single uncached path request on local Windows MATLAB, the
