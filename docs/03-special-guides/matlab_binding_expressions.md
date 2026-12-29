@@ -1,5 +1,7 @@
 # The fourteen deferred nested binding edits
 
+The [path lookup study](matlab_path_edits.md) measures the remaining delay after binding removal.
+
 The server now updates all seven expressions in both directions
 without another MATLAB parse. For the original edits the median
 time to the first nested symbol fell from **26.365 to 3.691 ms**.

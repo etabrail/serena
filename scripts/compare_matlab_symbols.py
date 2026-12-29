@@ -28,7 +28,7 @@ BINDING_EXPRESSIONS = {
     "two_lines": "abs(v)\n        z = z + abs(1)",
 }
 CAPTURE_TARGET = ("capture-target", "capture-full-target")
-CAPTURE_NAVIGATION = ("capture-navigation", "capture-full-navigation", *CAPTURE_TARGET)
+CAPTURE_NAVIGATION = ("capture-navigation", "capture-full-navigation", "path-cycle", *CAPTURE_TARGET)
 CAPTURE_EDITS = ("capture-fresh", "capture-many", "capture-argument", "capture-deep", "capture-large", "capture-full")
 LOCAL_EDITS = (
     "replace-local",
@@ -214,13 +214,13 @@ def run_binding_edits(ls: "MatlabLanguageServer", names: list[str], edits: str) 
             print(repr(results), flush=True)
 
 
-def capture_source(revision: int, edits: str) -> str:
+def capture_source(revision: int, edits: str, callee: str = "gain") -> str:
     """A nested read that resolves to a file or the enclosing assignment."""
-    target = "gain" if revision % 2 == 0 else "y"
+    target = callee if edits != "path-cycle" and revision % 2 == 0 else "y"
     argument = "[v]" if edits in ("capture-full-navigation", "capture-full-target") else "v"
     return (
         f"function y = trial(x)\n    {target} = x + {revision};\n    y = inner(1);\n"
-        f"    function z = inner(v)\n        z = gain({argument});\n    end\nend\n"
+        f"    function z = inner(v)\n        z = {callee}({argument});\n    end\nend\n"
     )
 
 
@@ -270,14 +270,15 @@ def run_capture_target(ls: "MatlabLanguageServer", edits: str) -> None:
             print(repr(results[:2]), flush=True)
 
 
-def run_capture_navigation(ls: "MatlabLanguageServer", edits: str) -> None:
+def run_capture_navigation(ls: "MatlabLanguageServer", edits: str, count: int) -> None:
     """Time both request orders at the same nested position after each unsaved edit."""
     path = "trial.m"
     with ls.open_file(path):
         print("ready", flush=True)
         for revision, _ in enumerate(sys.stdin, start=1):
-            # alternate the first request independently of the edit direction
-            text = capture_source(revision, edits)
+            # visit each external name twice before advancing to the next file
+            callee = f"gain{(revision - 1) // 2 % (count - 1)}" if edits == "path-cycle" else "gain"
+            text = capture_source(revision, edits, callee)
             definition_first = revision % 4 in (1, 2)
             start = perf_counter_ns()
             ls.set_file_buffer_contents(path, text)
@@ -292,15 +293,15 @@ def run_capture_navigation(ls: "MatlabLanguageServer", edits: str) -> None:
             end = perf_counter_ns()
 
             # check the destination, scope and exact range independently of the other worker
-            bound = revision % 2 == 0
-            expected = (path, 1, 4) if bound else ("gain.m", 0, 13)
+            bound = edits != "path-cycle" and revision % 2 == 0
+            expected = (path, 1, 4) if bound else (f"{callee}.m", 0, 13)
             assert definition.status == "resolved" and len(definition.locations) == 1, definition
             location = definition.locations[0]
             pos = location["range"]["start"]
             assert (location["relativePath"], pos["line"], pos["character"]) == expected, definition
             assert refs.coverage.status == "complete" and refs.coverage.symbol_scope == ("file" if bound else "workspace"), refs
             assert len(refs.locations) == 1 and refs.locations[0]["relativePath"] == path, refs
-            assert refs.locations[0]["range"] == {"start": {"line": 4, "character": 12}, "end": {"line": 4, "character": 16}}
+            assert refs.locations[0]["range"] == {"start": {"line": 4, "character": 12}, "end": {"line": 4, "character": 12 + len(callee)}}
             print(json.dumps({"first": (middle - start) / 1e6, "follow": (end - middle) / 1e6}))
             print(repr([definition, refs]), flush=True)
 
@@ -596,7 +597,7 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
                 run_capture_target(ls, edits)
                 return
             if edits in CAPTURE_NAVIGATION:
-                run_capture_navigation(ls, edits)
+                run_capture_navigation(ls, edits, count)
                 return
             if edits == "local-followup":
                 run_local_followup(ls, names[0])
@@ -684,12 +685,16 @@ def compare(
     with temporary_project() as root, ExitStack() as stack:
         root.mkdir()
         if matlab:
-            if edits in CAPTURE_NAVIGATION:
-                (root / "trial.m").write_text(capture_source(0, edits), encoding="utf-8")
+            reserved = 0
             if edits in CAPTURE_NAVIGATION or edits == "binding-definitions":
-                (root / "gain.m").write_text("function z = gain(x)\n    z = 2*x;\nend\n", encoding="utf-8")
+                callees = [f"gain{i}" for i in range(count - 1)] if edits == "path-cycle" else ["gain"]
+                for callee in callees:
+                    (root / f"{callee}.m").write_text(f"function z = {callee}(x)\n    z = 2*x;\nend\n", encoding="utf-8")
+                reserved = len(callees)
+                if edits in CAPTURE_NAVIGATION:
+                    (root / "trial.m").write_text(capture_source(0, edits, callees[0]), encoding="utf-8")
+                    reserved += 1
             expressions = tuple(BINDING_EXPRESSIONS.values())
-            reserved = 2 if edits in CAPTURE_NAVIGATION else int(edits == "binding-definitions")
             for index, qualified in enumerate(live_names(count - reserved, folders)):
                 package, part, name = qualified.split(".")
                 folder = root / f"+{package}" / f"+{part}"
@@ -753,6 +758,7 @@ def main() -> None:
             "Capture-many uses 32 calls. Capture-argument passes the name to a call. Capture-deep uses a grandchild. "
             "Capture-large adds 500 assignments. Capture-full uses a vector subscript. "
             "Capture-navigation and capture-full-navigation alternate definition and reference order. "
+            "Path-cycle rotates through external functions, with two edits per name and four warmup edits. "
             "Capture-target and capture-full-target compare the reference target with a separate definition lookup. "
             "Binding-exact inserts or removes a parent assignment in seven files. Binding-fresh changes each revision. "
             "Binding-large puts 500 assignments before the change. Binding-definitions follows the first read in each file. "

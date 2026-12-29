@@ -26,7 +26,7 @@ from serena.symbol import LanguageServerSymbolLocation, LanguageServerSymbolRetr
 from solidlsp import SolidLanguageServer
 from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 from solidlsp.ls_config import LanguageServerId
-from solidlsp.lsp_protocol_handler.lsp_types import SymbolKind
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType, SymbolKind
 from solidlsp.mutations import MutationPlan, SealedPlan, StalePlan
 from solidlsp.navigation import BoundPositionTarget, NavigationPosition
 from test.conftest import create_default_serena_config, language_server_tests_enabled, start_ls_context
@@ -174,6 +174,35 @@ class TestMatlabLanguageServerReferences:
                 assert restored == before, expression
                 if expression != "gain.v":
                     assert before == [(path, 3, 12), *((path, 3 + offset, col) for offset, col in extra)], expression
+
+    def test_matlab_path_across_edits(self, tmp_path: Path) -> None:
+        """Follow a shared function across a local shadow and a watched declaration change."""
+        caller = "trial.m"
+        target = tmp_path / "scaleSignal.m"
+        definition = "function y = scaleSignal(x)\n    y = 2*x;\nend\n"
+        target.write_text(definition, encoding="utf-8")
+        source = (
+            "function y = trial(x)\n    y = scaleSignal(x);\nend\n"
+            "function z = other(x)\n    scaleSignal = x;\n    z = scaleSignal(x);\nend\n"
+        )
+        (tmp_path / caller).write_text(source, encoding="utf-8")
+
+        with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(caller):
+            # distinguish a local variable from a file with the same name
+            for binding, rows in (("scaleSignal", [1]), ("z", [1, 5]), ("scaleSignal", [1])):
+                ls.set_file_buffer_contents(caller, source.replace("scaleSignal = x", f"{binding} = x"))
+                refs = ls.request_references_with_status(caller, 1, 8)
+                assert refs.coverage.status == "complete"
+                assert [(r["relativePath"], r["range"]["start"]["line"]) for r in refs.locations] == [(caller, row) for row in rows]
+                other = ls.request_definition(caller, 5, 8)
+                expected = (caller, 4) if binding == "scaleSignal" else (target.name, 0)
+                assert [(loc["relativePath"], loc["range"]["start"]["line"]) for loc in other] == [expected]
+
+            # follow the moved declaration after a disk edit
+            target.write_text("% Scale the input.\n\n" + definition, encoding="utf-8")
+            ls.notify_watched_files_changed({"changes": [{"uri": target.as_uri(), "type": FileChangeType.Changed}]})
+            moved = ls.request_definition(caller, 1, 8)
+            assert [(loc["relativePath"], loc["range"]["start"]) for loc in moved] == [(target.name, {"line": 2, "character": 13})]
 
     def test_matlab_extract_and_inline_local(self, tmp_path: Path) -> None:
         """Find the current definition and reads across unsaved extraction and inlining."""
