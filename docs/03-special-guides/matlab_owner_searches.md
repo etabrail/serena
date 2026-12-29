@@ -1,5 +1,7 @@
 # MATLAB reference owners and project filters
 
+See [the follow-up study](matlab_reference_rows.md) for the cost of decoding owner metadata.
+
 In the final live MATLAB comparison, the updated pair cut median
 repeat time **5.4%**, from **17.509 to 16.556 ms**. It won 108 of
 144 repeat requests across 128 callers. The first-visit median fell

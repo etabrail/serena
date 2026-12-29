@@ -500,7 +500,8 @@ def test_runtime_matlab_reference_files(tmp_path: pathlib.Path) -> None:
         assert result["outcome"] == "analyzed"
         assert result["limitations"] == []
         for group in result["files"]:
-            entity_ids = {entity["id"] for entity in group["entities"]}
+            assert all(isinstance(row, list) and len(row) == 17 for row in group["entities"])
+            entity_ids = {row[0] for row in group["entities"]}
             for run in group["runs"]:
                 assert set(run) == {"spans", "role", "ownerId"}
                 assert run["ownerId"] in entity_ids
@@ -4017,7 +4018,11 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     # 5. v45 through v55 peers are rejected in both directions; only exact v56 is accepted.
     assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 56
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 56}, "matlabReferenceRuns": True}
+    assert client_caps["experimental"] == {
+        "matlabAnalysisProtocol": {"version": 56},
+        "matlabReferenceRuns": True,
+        "matlabReferenceEntityRows": True,
+    }
     for retired_version in (45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55):
         with pytest.raises(SolidLSPException, match="expected exact version 56"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(
@@ -4029,7 +4034,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
         index_workspace=True,
     )
     assert session.version == 56
-    assert not session.reference_runs
+    assert session.reference_format == "sites"
 
 
 def test_matlab_both_hidden_ambiguity_reports_two_hidden_candidates(tmp_path: pathlib.Path) -> None:

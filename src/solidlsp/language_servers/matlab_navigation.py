@@ -89,7 +89,7 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
             self.METHOD_REFERENCES, target, includeDeclaration=include_declaration, includeImports=include_imports
         )
         return self._references.decode(
-            raw_response, submitted_target=target, include_body=include_body, reference_runs=session.reference_runs
+            raw_response, submitted_target=target, include_body=include_body, reference_format=session.reference_format
         )
 
     def resolve_implementations(

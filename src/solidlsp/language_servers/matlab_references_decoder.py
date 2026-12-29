@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, ClassVar, get_args
 from solidlsp.language_servers.matlab_diagnostics import MatlabCandidateDiagnostics, MatlabEvidencePaths, MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_admission import MatlabNavigationAdmission
 from solidlsp.language_servers.matlab_navigation_analysis import MatlabNavigationAnalysis
-from solidlsp.language_servers.matlab_navigation_files import MatlabNavigationFiles, MatlabReferenceRun, MatlabUnresolvedOwner, proto_err
+from solidlsp.language_servers.matlab_navigation_files import (
+    MatlabNavigationFiles,
+    MatlabReferenceRun,
+    MatlabUnresolvedOwner,
+    ReferenceFormat,
+    proto_err,
+)
 from solidlsp.navigation import (
     AuthoritativeReferenceOccurrence,
     AuthoritativeReferencesResult,
@@ -89,14 +95,12 @@ class MatlabReferencesResponseDecoder:
         *,
         submitted_target: BoundSymbolTarget,
         include_body: bool,
-        reference_runs: bool,
+        reference_format: ReferenceFormat,
     ) -> AuthoritativeReferencesResult:
         method = self.METHOD
         analysis = MatlabNavigationAnalysis.parse(response, method, self._ls)
         payload = analysis.payload
-        files = MatlabNavigationFiles(
-            payload["files"], method, submitted_target.source, reference_format="runs" if reference_runs else "sites"
-        )
+        files = MatlabNavigationFiles(payload["files"], method, submitted_target.source, reference_format=reference_format)
         unresolved_candidates = MatlabCandidateDiagnostics.parse(payload["unresolvedCandidates"], method)
 
         # bind the response to the selected source before applying project rules

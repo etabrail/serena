@@ -46,6 +46,7 @@ from solidlsp.language_servers.matlab_field_analysis import MatlabFieldAnalysisD
 from solidlsp.language_servers.matlab_mutation import MatlabAuthoritativeMutations
 from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolicy
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
+from solidlsp.language_servers.matlab_navigation_files import ReferenceFormat
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorParser
 from solidlsp.language_servers.matlab_sources import MatlabSourceTable, MatlabSourceViews
 from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
@@ -137,11 +138,15 @@ class MatlabLanguageServer(SolidLanguageServer):
 
         version: int
         index_workspace: bool
-        reference_runs: bool = False
+        reference_format: ReferenceFormat = "sites"
 
         @classmethod
         def client_experimental_capabilities(cls) -> dict[str, dict[str, int] | bool]:
-            return {cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}, "matlabReferenceRuns": True}
+            return {
+                cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION},
+                "matlabReferenceRuns": True,
+                "matlabReferenceEntityRows": True,
+            }
 
         @classmethod
         def from_initialize_response(
@@ -216,11 +221,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                     "but did not advertise documentSymbolProvider."
                 )
 
-            return cls(
-                version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
-                index_workspace=index_workspace,
-                reference_runs=experimental.get("matlabReferenceRuns") is True,
-            )
+            reference_format: ReferenceFormat = "sites"
+            if experimental.get("matlabReferenceRuns") is True:
+                reference_format = "rows" if experimental.get("matlabReferenceEntityRows") is True else "runs"
+            return cls(version=MATLAB_ANALYSIS_PROTOCOL_VERSION, index_workspace=index_workspace, reference_format=reference_format)
 
     @staticmethod
     def _parse_index_workspace_setting(custom_settings: SolidLSPSettings.CustomLSSettings | None) -> bool:

@@ -689,7 +689,11 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "resourceOperations": ["delete", "rename"],
         "failureHandling": "transactional",
     }
-    assert experimental_caps == {"matlabAnalysisProtocol": {"version": 56}, "matlabReferenceRuns": True}
+    assert experimental_caps == {
+        "matlabAnalysisProtocol": {"version": 56},
+        "matlabReferenceRuns": True,
+        "matlabReferenceEntityRows": True,
+    }
     assert general_caps == {
         "staleRequestSupport": {
             "cancel": False,
@@ -1001,10 +1005,13 @@ def _setup_refs_with_status_server(
     index_workspace: bool = True,
     ignored_paths: list[str] | None = None,
     reference_runs: bool = False,
+    entity_rows: bool = False,
 ) -> tuple[MatlabLanguageServer, Mock, pathlib.Path]:
     caps = _valid_protocol_capabilities()
     if reference_runs:
         caps["experimental"]["matlabReferenceRuns"] = True
+    if entity_rows:
+        caps["experimental"]["matlabReferenceEntityRows"] = True
     language_server, server, _handlers = _start_mock_matlab_server(
         tmp_path,
         caps,
@@ -1906,10 +1913,12 @@ def test_matlab_navigation_derives_coverage_before_filtering(tmp_path: pathlib.P
             resolve(target)
 
 
-@pytest.mark.parametrize("reference_runs", [False, True])
-def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp_path: pathlib.Path, reference_runs: bool) -> None:
+@pytest.mark.parametrize(("reference_runs", "entity_rows"), [(False, False), (True, False), (True, True)])
+def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(
+    tmp_path: pathlib.Path, reference_runs: bool, entity_rows: bool
+) -> None:
     """A recursive call has the selected function as its physical owner."""
-    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=reference_runs)
+    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=reference_runs, entity_rows=entity_rows)
     nav = ls.get_authoritative_navigation()
     path = root / "foo.m"
     entity = _v6_symbol_entity(
@@ -1919,6 +1928,7 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
         rng={"start": {"line": 0, "character": 0}, "end": {"line": 4, "character": 3}},
         sel_rng={"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 12}},
     )
+    row = ["e0", "symbol", "foo", "foo", "", 12, None, None, None, 0, 0, 4, 3, 0, 9, 0, 12]
 
     # reuse the response ID after an edit to the selected function
     for step, column in ((1, 0), (2, 0), (3, 4)):
@@ -1937,7 +1947,7 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
             "limitations": [],
             "targetEntityId": "e0",
             "symbolScope": "workspace",
-            "files": [{"revision": _v6_closed_source(path), "entities": [entity], **records}],
+            "files": [{"revision": _v6_closed_source(path), "entities": [row if entity_rows else entity], **records}],
             "failedFiles": [],
             "skippedFiles": [],
             "unresolvedCandidates": [],
@@ -1949,6 +1959,45 @@ def test_matlab_recursive_reference_returns_the_owner_body_for_each_revision(tmp
         assert (call.range.start.character, call.range.end.character) == (column, column + 3)
         assert call.owner.source_snapshot == result.target.source_snapshot == target.source
         assert call.owner.body is not None and call.owner.body.get_text() == body
+
+
+def test_matlab_reference_rows_follow_the_current_owner_and_selection(tmp_path: pathlib.Path) -> None:
+    """Keep response IDs local when the owner changes during an edit."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path, reference_runs=True, entity_rows=True)
+    nav = ls.get_authoritative_navigation()
+    target = root / "foo.m"
+    target.write_bytes(b"function foo()\nend\n")
+    bound = nav.bind_name_target("foo.m", "/foo")
+    caller = root / "caller.m"
+    caller.write_bytes(b"function caller()\nfoo();\nend\n")
+    target_row = ["e0", "symbol", "foo", "foo", "", 12, None, None, "definition", 0, 0, 1, 3, 0, 9, 0, 12]
+    owner = ["e1", "symbol", "caller", "caller", "", 12, None, None, "definition", 0, 0, 2, 3, 0, 9, 0, 15]
+    run = {"role": "identifier", "ownerId": "e1", "spans": [1, 0, 1, 3]}
+    server.send_request.return_value = {
+        "outcome": "analyzed",
+        "limitations": [],
+        "targetEntityId": "e0",
+        "symbolScope": "workspace",
+        "files": [
+            {"revision": _v6_closed_source(target), "entities": [target_row], "runs": []},
+            {"revision": _v6_closed_source(caller), "entities": [owner], "runs": [run]},
+        ],
+        "failedFiles": [],
+        "skippedFiles": [],
+        "unresolvedCandidates": [],
+    }
+    (first,) = nav.resolve_references(bound).occurrences
+    assert first.owner and first.owner.name == "caller"
+
+    # the next response uses the same ID for the local function
+    caller.write_bytes(b"function caller()\nend\nfunction other()\nfoo();\nend\n")
+    server.send_request.return_value["files"][1]["revision"] = _v6_closed_source(caller)
+    owner[:] = ["e1", "symbol", "other", "other", "", 12, None, None, "definition", 2, 0, 4, 3, 2, 9, 2, 14]
+    run["spans"] = [3, 0, 3, 3]
+    (second,) = nav.resolve_references(bound).occurrences
+    assert second.owner and second.owner.name == "other"
+    assert (second.owner.selection_range.start.line, second.owner.selection_range.end.character) == (2, 14)
+    assert first.owner.name == "caller"
 
 
 def test_matlab_reference_runs_bind_each_revision_and_preserve_owner_issues(tmp_path: pathlib.Path) -> None:
@@ -8843,7 +8892,7 @@ def test_runtime_matlab_server_bundle_protocol_handshake_and_teardown(
         )
         session = MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(init_res, index_workspace=True)
         assert session.version == MATLAB_ANALYSIS_PROTOCOL_VERSION
-        assert session.reference_runs
+        assert session.reference_format == "rows"
         assert init_res["capabilities"]["experimental"] == serena_client_caps["experimental"]
 
         query_res = srv_ok.send_request(

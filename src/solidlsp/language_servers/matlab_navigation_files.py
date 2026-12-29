@@ -23,6 +23,8 @@ from solidlsp.navigation import (
 )
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
+ReferenceFormat = Literal["sites", "runs", "rows"]
+
 _VALID_DECLARATION_ROLES = frozenset(get_args(NavigationDeclarationRole))
 _VALID_OCCURRENCE_ROLES = REFERENCE_ROLES
 _VALID_OWNER_ISSUES = frozenset(get_args(ReferenceOwnerIssue))
@@ -145,6 +147,7 @@ class MatlabNavigationFiles:
     """Decode and validate the file-grouped local entity table of one navigation response."""
 
     _COORDINATES_PER_BLOCK = 64 * 4
+    _REUSED_ROWS = 1024
 
     def __init__(
         self,
@@ -153,14 +156,16 @@ class MatlabNavigationFiles:
         source: SymbolSourceSnapshot | None = None,
         *,
         sources: Collection[SymbolSourceSnapshot] | None = None,
-        reference_format: Literal["sites", "runs"] | None = None,
+        reference_format: ReferenceFormat | None = None,
     ) -> None:
         self._method = method
         if not isinstance(raw_files, list):
             raise proto_err(method, "'files' must be a list.")
 
         raw_groups = cast(list[dict[str, Any]], raw_files)
-        expected_group_keys = _NAVIGATION_GROUP_KEYS | {reference_format} if reference_format else _NAVIGATION_GROUP_KEYS
+        parse_entity = self._parse_entity_row if reference_format == "rows" else self._parse_entity
+        records: Literal["sites", "runs"] | None = "runs" if reference_format == "rows" else reference_format
+        expected_group_keys = _NAVIGATION_GROUP_KEYS | {records} if records else _NAVIGATION_GROUP_KEYS
         for idx, raw_group in enumerate(raw_files):
             if not isinstance(raw_group, dict):
                 raise proto_err(method, f"files[{idx}] must be an object.")
@@ -169,8 +174,8 @@ class MatlabNavigationFiles:
                 raise proto_err(method, f"files[{idx}] must contain exactly {sorted(expected_group_keys)}.")
             if not isinstance(group["entities"], list):
                 raise proto_err(method, f"files[{idx}].entities must be a list.")
-            if reference_format and not isinstance(group[reference_format], list):
-                raise proto_err(method, f"files[{idx}].{reference_format} must be a list.")
+            if records and not isinstance(group[records], list):
+                raise proto_err(method, f"files[{idx}].{records} must be a list.")
 
         self._sources = MatlabSourceTable([group["revision"] for group in raw_groups], method, source, sources=sources)
 
@@ -179,12 +184,18 @@ class MatlabNavigationFiles:
         groups: list[MatlabNavigationFileGroup] = []
         for idx, raw_group in enumerate(raw_groups):
             uri = cast(str, raw_group["revision"]["uri"])
-            entities = tuple(
-                self._parse_entity(raw_ent, method, f"files[{idx}].entities[{eidx}]") for eidx, raw_ent in enumerate(raw_group["entities"])
-            )
+            entities: list[MatlabNavigationEntity] = []
+            for eidx, raw_ent in enumerate(raw_group["entities"]):
+                entity = parse_entity(raw_ent, method, f"files[{idx}].entities[{eidx}]")
+                if entity.id in self._entities_by_id:
+                    raise proto_err(method, f"duplicate entity id {entity.id!r}.")
+                self._entities_by_id[entity.id] = entity
+                self._group_uri_by_entity_id[entity.id] = uri
+                entities.append(entity)
+
             runs: tuple[MatlabReferenceRun, ...] = ()
-            if reference_format:
-                runs = tuple(self._parse_reference_runs(raw_group[reference_format], reference_format, method, idx))
+            if records:
+                runs = tuple(self._parse_reference_runs(raw_group[records], records, method, idx))
                 if not entities and not runs:
                     raise proto_err(method, f"files[{idx}] has neither entities nor sites.")
             elif not entities:
@@ -197,18 +208,9 @@ class MatlabNavigationFiles:
                         if range_key in seen_ranges:
                             raise proto_err(method, f"duplicate reference range in files[{idx}] at site {len(seen_ranges)}.")
                         seen_ranges.add(range_key)
-
-            for entity in entities:
-                if entity.id in self._entities_by_id:
-                    raise proto_err(method, f"duplicate entity id {entity.id!r}.")
-                self._entities_by_id[entity.id] = entity
-                self._group_uri_by_entity_id[entity.id] = uri
-            if runs:
-                group_entity_ids = {entity.id for entity in entities}
-                for run in runs:
-                    if isinstance(run.owner, str) and run.owner not in group_entity_ids:
+                    if isinstance(run.owner, str) and self._group_uri_by_entity_id.get(run.owner) != uri:
                         raise proto_err(method, f"reference owner {run.owner!r} must identify an entity in the same file group.")
-            groups.append(MatlabNavigationFileGroup(uri=uri, entities=entities, runs=runs))
+            groups.append(MatlabNavigationFileGroup(uri=uri, entities=tuple(entities), runs=runs))
         self._groups = tuple(groups)
 
     @property
@@ -241,6 +243,47 @@ class MatlabNavigationFiles:
         """Check before project filtering that emitted entities equal the referenced IDs exactly."""
         if set(referenced_ids) != self._entities_by_id.keys():
             raise proto_err(self._method, "file entities must match the referenced entity IDs 1-to-1.")
+
+    def _parse_entity_row(self, raw: object, method: str, ctx: str) -> MatlabNavigationEntity:
+        """Decode the fixed fields and two UTF-16 ranges of a reference entity."""
+        if not isinstance(raw, list) or len(raw) != 17:
+            raise proto_err(method, f"{ctx} must be a 17-element entity row.")
+
+        # keep a scan larger than the cache from evicting its own prefix
+        if len(self._entities_by_id) >= self._REUSED_ROWS:
+            return self._expand_entity(method, ctx, *raw)
+        try:
+            return self._cached_entity(method, ctx, *raw)
+        except TypeError as exc:
+            raise proto_err(method, f"{ctx} must contain scalar fields.") from exc
+
+    @staticmethod
+    @lru_cache(maxsize=_REUSED_ROWS, typed=True)
+    def _cached_entity(method: str, ctx: str, *row: Any) -> MatlabNavigationEntity:
+        return MatlabNavigationFiles._expand_entity(method, ctx, *row)
+
+    @staticmethod
+    def _expand_entity(method: str, ctx: str, *row: Any) -> MatlabNavigationEntity:
+        def span(i: int) -> Range:
+            return {
+                "start": {"line": row[i], "character": row[i + 1]},
+                "end": {"line": row[i + 2], "character": row[i + 3]},
+            }
+
+        entity: dict[str, Any] = {
+            "id": row[0],
+            "entityKind": row[1],
+            "name": row[2],
+            "namePath": row[3],
+            "containerName": row[4],
+            "symbolKind": row[5],
+            "range": span(9),
+            "selectionRange": span(13),
+        }
+        for i, key in enumerate(("qualifiedName", "overloadIndex", "declarationRole"), 6):
+            if row[i] is not None:
+                entity[key] = row[i]
+        return MatlabNavigationFiles._parse_entity(entity, method, ctx)
 
     @staticmethod
     def _parse_entity(raw_item: object, method: str, ctx: str) -> MatlabNavigationEntity:
