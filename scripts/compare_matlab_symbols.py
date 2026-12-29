@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
+CAPTURE_TARGET = ("capture-target", "capture-full-target")
+CAPTURE_NAVIGATION = ("capture-navigation", "capture-full-navigation", *CAPTURE_TARGET)
+CAPTURE_EDITS = ("capture-fresh", "capture-many", "capture-argument", "capture-deep", "capture-large", "capture-full")
 LOCAL_EDITS = (
     "replace-local",
     "local-references",
@@ -28,10 +31,10 @@ LOCAL_EDITS = (
     "local-insert",
     "local-capture",
 )
-REPLACEMENTS = ("replace", "replace-large", "replace-span", *LOCAL_EDITS)
+REPLACEMENTS = ("replace", "replace-large", "replace-span", *LOCAL_EDITS, *CAPTURE_EDITS, *CAPTURE_NAVIGATION)
 NESTED_EDITS = (*REPLACEMENTS, "format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
 DISK_LAYOUT_EDITS = ("disk-indent", "disk-format", "disk-format-large")
-DISK_EDITS = ("disk-local", "disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
+DISK_EDITS = ("disk-capture", "disk-local", "disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
 VISIT_EDITS = ("visit", "visit-body", "visit-large")
 EDIT_METRICS = ("commit", "reindexed", "reindexed_rpc", "warm", "warm_rpc")
 LIVE_METRICS = ("warm", "suffix", "miss", "all")
@@ -103,13 +106,119 @@ def replacement_source(name: str, edits: str, revision: int) -> str:
         if edits == "local-comment":
             body = "% Compute the offset.\n    " + body
 
-    large = edits in ("replace-large", "local-large")
+    large = edits in ("replace-large", "local-large", "capture-large")
     source = nested_source(name, "advanceState", 1, assignments=500 if large else 0)
+    if edits in CAPTURE_EDITS or edits == "disk-capture":
+        # change both revisions on every round while retaining the nested expression
+        body = f"abs = x + {revision};" if revision % 2 == 0 else f"y = x + {revision};"
+        body += "\n    y = advanceState(1);"
+        expression = "abs(v)"
+        if edits == "capture-argument":
+            expression = "sin(abs)"
+        elif edits == "capture-full":
+            expression = "abs([v])"
+        elif edits == "capture-deep":
+            expression = "child(v)"
+            source = source.replace("    end\nend\n", "        function a = child(w)\n            a = abs(w);\n        end\n    end\nend\n")
+        elif edits == "capture-many":
+            expression = " + ".join(["abs(v)"] * 32)
+        source = source.replace("y = advanceState(x);", "y = x;").replace("z = v + 1;", f"z = {expression};")
     if edits == "local-capture":
         # the same nested expression alternates between a function call and indexing
         source = source.replace("y = advanceState(x);", "y = x;").replace("z = v + 1;", "z = abs(v);")
         body = body.replace("offset", "abs") + "\n    y = advanceState(1);"
     return source.replace("    function z", f"    {body}\n    function z")
+
+
+def capture_source(revision: int, edits: str) -> str:
+    """A nested read that resolves to a file or the enclosing assignment."""
+    target = "gain" if revision % 2 == 0 else "y"
+    argument = "[v]" if edits in ("capture-full-navigation", "capture-full-target") else "v"
+    return (
+        f"function y = trial(x)\n    {target} = x + {revision};\n    y = inner(1);\n"
+        f"    function z = inner(v)\n        z = gain({argument});\n    end\nend\n"
+    )
+
+
+def run_capture_target(ls: "MatlabLanguageServer", edits: str) -> None:
+    """Compare the reference target with a separate definition lookup on both revisions."""
+    from solidlsp.navigation import BoundPositionTarget, NavigationPosition
+
+    path = "trial.m"
+    nav = ls.get_authoritative_navigation()
+    position = NavigationPosition(line=4, character=12)
+    with ls.open_file(path):
+        print("ready", flush=True)
+        for step, _ in enumerate(sys.stdin):
+            # replay both transitions for each method, alternating which method runs first
+            methods = ("separate", "target") if step % 2 == 0 else ("target", "separate")
+            times = {}
+            results = []
+            for method in methods:
+                for revision in (2 * step + 1, 2 * step + 2):
+                    text = capture_source(revision, edits)
+                    bound = revision % 2 == 0
+                    direction = "add" if bound else "remove"
+                    start = perf_counter_ns()
+                    ls.set_file_buffer_contents(path, text)
+                    source, _view = nav.capture_source_view(path)
+                    request = BoundPositionTarget(source=source, position=position)
+                    definition = nav.resolve_definition(request) if method == "separate" else None
+                    refs = nav.resolve_references(request, include_imports=True)
+                    times[f"{method}_{direction}"] = (perf_counter_ns() - start) / 1e6
+
+                    # compare the physical selection and occurrence, excluding changing version evidence
+                    assert refs.coverage.status == "complete" and len(refs.occurrences) == 1, refs
+                    use = refs.occurrences[0]
+                    assert use.relative_path == path and use.range.start == position, refs
+                    entity = refs.target
+                    assert entity is not None, refs
+                    selection = (entity.relative_path, entity.selection_range)
+                    expected = (path, 1, 4) if bound else ("gain.m", 0, 13)
+                    assert (entity.relative_path, entity.selection_range.start.line, entity.selection_range.start.character) == expected
+                    if definition is not None:
+                        assert definition.status == "resolved" and len(definition.declarations) == 1
+                        declaration = definition.declarations[0]
+                        assert (declaration.relative_path, declaration.selection_range) == selection
+                    results.append((selection, use.relative_path, use.range, refs.coverage))
+            assert results[:2] == results[2:]
+            print(json.dumps(times))
+            print(repr(results[:2]), flush=True)
+
+
+def run_capture_navigation(ls: "MatlabLanguageServer", edits: str) -> None:
+    """Time both request orders at the same nested position after each unsaved edit."""
+    path = "trial.m"
+    with ls.open_file(path):
+        print("ready", flush=True)
+        for revision, _ in enumerate(sys.stdin, start=1):
+            # alternate the first request independently of the edit direction
+            text = capture_source(revision, edits)
+            definition_first = revision % 4 in (1, 2)
+            start = perf_counter_ns()
+            ls.set_file_buffer_contents(path, text)
+            if definition_first:
+                definition = ls.request_definition_with_status(path, 4, 12)
+                middle = perf_counter_ns()
+                refs = ls.request_references_with_status(path, 4, 12)
+            else:
+                refs = ls.request_references_with_status(path, 4, 12)
+                middle = perf_counter_ns()
+                definition = ls.request_definition_with_status(path, 4, 12)
+            end = perf_counter_ns()
+
+            # check the destination, scope and exact range independently of the other worker
+            bound = revision % 2 == 0
+            expected = (path, 1, 4) if bound else ("gain.m", 0, 13)
+            assert definition.status == "resolved" and len(definition.locations) == 1, definition
+            location = definition.locations[0]
+            pos = location["range"]["start"]
+            assert (location["relativePath"], pos["line"], pos["character"]) == expected, definition
+            assert refs.coverage.status == "complete" and refs.coverage.symbol_scope == ("file" if bound else "workspace"), refs
+            assert len(refs.locations) == 1 and refs.locations[0]["relativePath"] == path, refs
+            assert refs.locations[0]["range"] == {"start": {"line": 4, "character": 12}, "end": {"line": 4, "character": 16}}
+            print(json.dumps({"first": (middle - start) / 1e6, "follow": (end - middle) / 1e6}))
+            print(repr([definition, refs]), flush=True)
 
 
 def run_local_references(ls: "MatlabLanguageServer", target: str) -> None:
@@ -280,7 +389,7 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
         path = root / f"+{package}" / f"+{part}" / f"{name}.m"
         uri = path.as_uri()
         local = f"step{step}"
-        if edits in ("disk-replace", "disk-local"):
+        if edits in ("disk-replace", "disk-local", "disk-capture"):
             local = "advanceState"
             text = replacement_source(name, edits, 1 + step // len(names))
         elif edits in DISK_LAYOUT_EDITS:
@@ -315,7 +424,7 @@ def run_disk_changes(ls: "MatlabLanguageServer", root: Path, names: list[str], e
 
 def disk_function(name: str, edits: str, value: int = 1) -> str:
     """Build the indexed function for a visit or a change to its literal."""
-    if edits in REPLACEMENTS or edits in ("disk-replace", "disk-local"):
+    if edits in REPLACEMENTS or edits in ("disk-replace", "disk-local", "disk-capture"):
         return replacement_source(name, edits, 0)
     if edits == "disk-rename" or edits in DISK_LAYOUT_EDITS:
         return formatted_source(name, edits, 1)
@@ -396,6 +505,12 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             ls.start()
             first = ls.request_symbol_query(catalog)
             assert first.coverage.status == "complete" and len(first.files) == count
+            if edits in CAPTURE_TARGET:
+                run_capture_target(ls, edits)
+                return
+            if edits in CAPTURE_NAVIGATION:
+                run_capture_navigation(ls, edits)
+                return
             if edits == "local-followup":
                 run_local_followup(ls, names[0])
                 return
@@ -446,6 +561,10 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
 def measurement_columns(matlab: Path | None, edits: str) -> tuple[str, ...]:
     """Select timings for the live or pre-indexed workload."""
     if matlab:
+        if edits in CAPTURE_TARGET:
+            return ("separate_remove", "separate_add", "target_remove", "target_add")
+        if edits in CAPTURE_NAVIGATION:
+            return ("first", "follow")
         if edits == "local-followup":
             return ("recapture", "reuse")
         if edits == "local-references":
@@ -476,7 +595,10 @@ def compare(
     with temporary_project() as root, ExitStack() as stack:
         root.mkdir()
         if matlab:
-            for qualified in live_names(count, folders):
+            if edits in CAPTURE_NAVIGATION:
+                (root / "trial.m").write_text(capture_source(0, edits), encoding="utf-8")
+                (root / "gain.m").write_text("function z = gain(x)\n    z = 2*x;\nend\n", encoding="utf-8")
+            for qualified in live_names(count - 2 if edits in CAPTURE_NAVIGATION else count, folders):
                 package, part, name = qualified.split(".")
                 folder = root / f"+{package}" / f"+{part}"
                 folder.mkdir(parents=True, exist_ok=True)
@@ -531,7 +653,11 @@ def main() -> None:
             "Local-followup compares fresh and bound definition requests on the same revision. "
             "Local-input reads a previously defined local. "
             "Local-comment mentions the name in a comment. Local-insert keeps the next assignment. "
-            "Local-capture retains a nested use of the name. "
+            "Local-capture retains a nested use of the name. Capture-fresh and disk-capture change each revision. "
+            "Capture-many uses 32 calls. Capture-argument passes the name to a call. Capture-deep uses a grandchild. "
+            "Capture-large adds 500 assignments. Capture-full uses a vector subscript. "
+            "Capture-navigation and capture-full-navigation alternate definition and reference order. "
+            "Capture-target and capture-full-target compare the reference target with a separate definition lookup. "
             "Disk-rename starts with an indexed nested function. Disk-indent changes only indentation. "
             "Format also changes blank lines and comments in an open file. Disk-format does the same on disk. "
             "Visit adds a nested function before discard. Visit-body changes only a literal. "
@@ -543,6 +669,8 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.edits in CAPTURE_NAVIGATION and min(args.files) < 2:
+        parser.error("Capture navigation needs a caller and a separate function file.")
     if args.edits in (*NESTED_EDITS, *VISIT_EDITS, *DISK_EDITS) and not args.matlab:
         parser.error(f"--edits {args.edits} requires --matlab")
     with args.output.open("w", encoding="utf-8", newline="") as output:

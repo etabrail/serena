@@ -1,5 +1,7 @@
 # MATLAB locals after an edit
 
+The [nested binding study](matlab_nested_bindings.md) continues the capture control below.
+
 On a function with 500 extra assignments, the median time from a
 buffer edit to the first symbol fell from **286.277 to 3.164 ms**.
 Using Serena's editor API to change a small function and find

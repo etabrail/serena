@@ -127,6 +127,30 @@ class TestMatlabLanguageServerBasics:
 class TestMatlabLanguageServerReferences:
     """Test find references functionality of the MATLAB language server."""
 
+    def test_matlab_nested_capture(self, tmp_path: Path) -> None:
+        """Resolve a retained call across introduction and removal of its enclosing binding."""
+        path = "trial.m"
+        call = "function y = trial(x)\n    y = inner(1);\n    function z = inner(v)\n        z = gain(v);\n    end\nend\n"
+        index = call.replace("    y = inner", "    gain = x;\n    y = inner")
+        (tmp_path / path).write_text(call, encoding="utf-8")
+        (tmp_path / "gain.m").write_text("function z = gain(x)\n    z = 2*x;\nend\n", encoding="utf-8")
+
+        with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(path):
+            # follow the same token to the function, the captured variable and the function again
+            for text, row, target, line, column in (
+                (call, 3, "gain.m", 0, 13),
+                (index, 4, path, 1, 4),
+                (call, 3, "gain.m", 0, 13),
+            ):
+                ls.set_file_buffer_contents(path, text)
+                declaration = ls.request_definition(path, row, 12)
+                assert [loc["relativePath"] for loc in declaration] == [target]
+                assert declaration[0]["range"]["start"] == {"line": line, "character": column}
+                refs = ls.request_references_with_status(target, line, column)
+                assert refs.coverage.status == "complete"
+                assert [loc["relativePath"] for loc in refs.locations] == [path]
+                assert refs.locations[0]["range"]["start"] == {"line": row, "character": 12}
+
     def test_matlab_extract_and_inline_local(self, tmp_path: Path) -> None:
         """Find the current definition and reads across unsaved extraction and inlining."""
         path = "scaleValue.m"
