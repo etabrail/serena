@@ -6,7 +6,8 @@ fell by 8.255 ms. With eight nearby callers in a trusted
 project, the total median fell from **4.041 to 3.651 ms**.
 The gain depends on how many requested files share a directory and
 where they occur in the listing. One scattered workload took 22.4%
-longer in the ordinary runs.
+longer in the ordinary runs. The [CPU placement study](matlab_sparse_scheduling.md)
+repeats that comparison and measures exact lookups for scattered callers.
 
 See the [final requests](../_static/matlab-sibling-validation.csv) and
 [candidate trials](../_static/matlab-sibling-candidates.csv). The
@@ -163,7 +164,7 @@ ordinary result when estimating sparse query cost.
 ## Reproduce the comparisons
 
 Use sibling checkouts named `baseline` (Serena `6b551d78`), `client`
-(this revision) and `server` ([MATLAB-language-server `daf54b2`](https://github.com/etabrail/MATLAB-language-server/tree/daf54b2ed097487d054e5de2882405c4a71ed76d)).
+(`1ed73bba`) and `server` ([MATLAB-language-server `daf54b2`](https://github.com/etabrail/MATLAB-language-server/tree/daf54b2ed097487d054e5de2882405c4a71ed76d)).
 Install the server dependencies and Serena's development extra.
 Run from the parent directory with the client's Python environment.
 The host used Windows 11 Pro, a Core Ultra 9 285H, Python 3.13.18,

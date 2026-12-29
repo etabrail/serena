@@ -237,11 +237,22 @@ def _link_directory(alias: Path, root: Path) -> None:
 
 
 @pytest.mark.parametrize("redirect", ["file", "directory"])
-def test_untrusted_references_recheck_links_inside_the_workspace(tmp_path: Path, redirect: str) -> None:
+@pytest.mark.parametrize("restore_callers", [False, True])
+def test_untrusted_references_recheck_links_inside_the_workspace(tmp_path: Path, redirect: str, restore_callers: bool) -> None:
     """Reject a caller reached through a new link even when its target stays in the workspace."""
     ls, server, root = _setup_refs_with_status_server(tmp_path)
     ls.config = replace(ls.config, is_project_trusted=False)
     callers = _setup_sibling_references(root, server, 8)
+
+    # restore a sparse set of callers before replacing a file or its parent
+    if restore_callers:
+        for path in callers[:6]:
+            path.unlink()
+        partial = ls.request_references_with_status("foo.m", 0, 9)
+        assert [drop.reason for drop in partial.coverage.dropped_locations] == ["nonexistent_path"] * 6
+        for path in callers[:6]:
+            path.write_bytes(b"foo();\n")
+
     first = ls.request_references_with_status("foo.m", 0, 9)
     assert [loc["relativePath"] for loc in first.locations] == [str(path.relative_to(root)) for path in callers]
 

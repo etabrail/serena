@@ -11,13 +11,44 @@ import random
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from time import monotonic, perf_counter_ns, sleep
 from typing import Any, TextIO
 from unittest.mock import patch
+
+
+@dataclass(frozen=True)
+class BenchmarkPair:
+    """One client and server with optional logical CPUs for the timed requests."""
+
+    label: str
+    client: str
+    server: str
+    client_cpu: int | None
+    server_cpu: int | None
+
+    def bind(self, worker_pid: int) -> None:
+        """Set and verify affinity after startup so the server can use a different CPU."""
+        if self.client_cpu is None and self.server_cpu is None:
+            return
+
+        import psutil
+
+        # follow the launch shell to this worker's Node process
+        worker = psutil.Process(worker_pid)
+        if self.server_cpu is not None:
+            (server,) = (
+                p for p in worker.children(recursive=True) if p.name().lower() in {"node", "node.exe"} and "--stdio" in p.cmdline()
+            )
+            server.cpu_affinity([self.server_cpu])
+            assert server.cpu_affinity() == [self.server_cpu]
+        if self.client_cpu is not None:
+            worker.cpu_affinity([self.client_cpu])
+            assert worker.cpu_affinity() == [self.client_cpu]
 
 
 def caller_indices(callers: int, spread_over: int) -> list[int]:
@@ -108,7 +139,7 @@ def run_worker(
     cold: str = "reuse",
     stream: int = 0,
     second_spread_over: int = 0,
-    client_cpu: int | None = None,
+    trace_cpu: bool = False,
     ignored_paths: list[str] | None = None,
 ) -> None:
     """Measure requests through one server instance."""
@@ -205,38 +236,48 @@ def run_worker(
                         (f"caller{i:04}", offset + line, i + 7 if vary_columns else 8) for i in indices for line in range(1, sites + 1)
                     ]
                     queries.append((name, target, expected))
-            # restrict only the Python worker after the server starts
-            if client_cpu is not None:
-                import psutil
 
-                psutil.Process().cpu_affinity([client_cpu])
+            # sample the calling thread at the boundaries of the request and the reply
+            current_cpu = None
+            if trace_cpu and sys.platform == "win32":
+                import ctypes
 
+                current_cpu = ctypes.windll.kernel32.GetCurrentProcessorNumber
+            reply_cpu = 0
             send = ls.server.send_request
             rpc_ns = 0
 
             def timed_send(*args: Any, **kwargs: Any) -> Any:
-                nonlocal rpc_ns
+                nonlocal rpc_ns, reply_cpu
                 start = perf_counter_ns()
                 result = send(*args, **kwargs)
                 rpc_ns = perf_counter_ns() - start
+                if current_cpu is not None:
+                    reply_cpu = current_cpu()
                 return result
 
             if trace_gc:
                 pauses = [0, 0, 0]
                 gc.callbacks.append(measure_gc)
             with patch.object(ls.server, "send_request", timed_send):
-                print("ready", flush=True)
+                # report the interpreter PID even when a virtual environment uses a launcher
+                print(os.getpid(), flush=True)
                 for _request in sys.stdin:
                     if trace_gc:
                         pauses[:] = [0, 0, 0]
                     if not impact:
                         name, target, expected = queries[int(_request) % len(queries)]
+                    start_cpu = current_cpu() if current_cpu is not None else 0
                     start = perf_counter_ns()
                     if impact:
                         report = provider.resolve_test_impact(seeds, max_depth=4, max_nodes=1024)
-                        total_ns = perf_counter_ns() - start
-                        sample = [total_ns, rpc_ns, total_ns - rpc_ns, *pauses]
+                    else:
+                        result = nav.resolve_references(target)
+                    total_ns = perf_counter_ns() - start
+                    cpus = [start_cpu, reply_cpu, current_cpu()] if current_cpu is not None else []
+                    sample = [total_ns, rpc_ns, total_ns - rpc_ns, *pauses]
 
+                    if impact:
                         # check every seed and every path to a runnable test
                         assert report.outcome == "analyzed" and not report.gaps and not report.limitations, report.gaps
                         assert not report.failed_files and not report.skipped_files
@@ -248,10 +289,6 @@ def run_worker(
                         assert sorted(tuple(e.relative_path for e in item.chain) for item in report.selections) == chains
                         representation = repr(report)
                     else:
-                        result = nav.resolve_references(target)
-                        total_ns = perf_counter_ns() - start
-                        sample = [total_ns, rpc_ns, total_ns - rpc_ns, *pauses]
-
                         # compare owners, order and coverage before returning the entire result for comparison
                         assert result.coverage.status == "complete", result.coverage
                         assert result.target and result.target.name == name
@@ -262,7 +299,7 @@ def run_worker(
                         representation = repr(result)
                     if cold != "reuse":
                         sample.extend([ready - started, indexed - ready if cold == "indexed" else 0, start + total_ns - started])
-                    print(json.dumps(sample))
+                    print(json.dumps([sample, cpus]))
                     print(representation, flush=True)
         finally:
             if measure_gc in gc.callbacks:
@@ -289,7 +326,7 @@ def temporary_project() -> Iterator[Path]:
                 sleep(0.1)
 
 
-def compare(args: argparse.Namespace, output: TextIO) -> None:
+def compare(args: argparse.Namespace, pairs: list[BenchmarkPair], output: TextIO) -> None:
     """Compare full results across fresh or persistent sessions."""
     writer = csv.writer(output, lineterminator="\n")
     workload = {"files": args.files, "callers": args.callers, "sites": args.sites}
@@ -313,8 +350,6 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         workload["target"] = ""
     if args.ignore:
         workload["ignored_paths"] = json.dumps(args.ignore)
-    if args.client_cpu is not None:
-        workload["client_cpu"] = args.client_cpu
     if args.mixed:
         workload["mixed"] = 1
     if args.spread:
@@ -331,7 +366,24 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
     workload["trusted"] = int(not args.untrusted)
     gc_columns = ["gc0_ms", "gc1_ms", "gc2_ms"] if args.trace_gc else []
     startup_columns = ["start_ms", "barrier_ms", "first_result_ms"] if args.fresh else []
-    writer.writerow([*workload, "round", "position", "variant", "total_ms", "rpc_ms", "client_ms", *gc_columns, *startup_columns])
+    affinity = [name for name in ("client_cpu", "server_cpu") if getattr(args, name)]
+    trace_columns = ["start_cpu", "reply_cpu", "end_cpu"] if args.trace_cpu else []
+    writer.writerow(
+        [
+            *workload,
+            *affinity,
+            "round",
+            "position",
+            "variant",
+            "total_ms",
+            "rpc_ms",
+            "client_ms",
+            *gc_columns,
+            *startup_columns,
+            *trace_columns,
+        ]
+    )
+
     with temporary_project() as root:
         make_project(
             root,
@@ -352,22 +404,22 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         # start fresh workers sequentially so a competitor cannot index during the timed request
         separate_sessions = args.matlab and not args.interleave_live
         if args.fresh:
-            groups = [[args.pair[(i + position) % len(args.pair)]] for i in range(args.rounds) for position in range(len(args.pair))]
+            groups = [[pairs[(i + position) % len(pairs)]] for i in range(args.rounds) for position in range(len(pairs))]
         else:
-            groups = [[pair] for pair in args.pair] if separate_sessions else [args.pair]
+            groups = [[pair] for pair in pairs] if separate_sessions else [pairs]
         references: dict[int, str] = {}
         for session, group in enumerate(groups, start=1):
             with ExitStack() as stack:
                 workers = []
-                for label, client, server in group:
-                    paths = [str(Path(client).resolve() / "src"), str(Path(__file__).resolve().parents[1])]
+                for pair in group:
+                    paths = [str(Path(pair.client).resolve() / "src"), str(Path(__file__).resolve().parents[1])]
                     env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths), PYTHONUTF8="1")
                     command = [
                         sys.executable,
                         __file__,
                         "--worker",
                         str(root),
-                        str(Path(server).resolve()),
+                        str(Path(pair.server).resolve()),
                         str(args.callers),
                         str(args.sites),
                         args.matlab,
@@ -382,18 +434,20 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "indexed" if args.after_index else "fresh" if args.fresh else "reuse",
                         str(args.stream),
                         str(second_spread_over),
-                        str(args.client_cpu) if args.client_cpu is not None else "",
+                        "cpu" if args.trace_cpu else "plain",
                         *args.ignore,
                     ]
                     worker = stack.enter_context(
                         subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
                     )
                     assert worker.stdin and worker.stdout
-                    assert worker.stdout.readline().strip() == "ready", label
-                    workers.append((label, worker.stdin, worker.stdout))
+                    interpreter = worker.stdout.readline()
+                    assert interpreter, pair.label
+                    pair.bind(int(interpreter))
+                    workers.append((pair, worker.stdin, worker.stdout))
 
                 # optionally include the first search and its workspace preparation
-                trial, slot = divmod(session - 1, len(args.pair))
+                trial, slot = divmod(session - 1, len(pairs))
                 rounds = range(trial, trial + 1) if args.fresh else range(-args.warmups, args.rounds)
                 for i in rounds:
                     # reverse the sequence so each hit count sees both launch positions
@@ -408,14 +462,18 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         if args.alternate_layouts:
                             workload["spread"] = int(spread_second if query else args.spread)
                             workload["target"] = "second" if query else "callee"
-                    for position, (label, request, reply) in enumerate(workers, start=1):
+                    for position, (pair, request, reply) in enumerate(workers, start=1):
                         print(query, file=request, flush=True)
-                        sample = json.loads(reply.readline())
+                        sample, cpus = json.loads(reply.readline())
+                        if args.trace_cpu and pair.client_cpu is not None:
+                            assert cpus == [pair.client_cpu] * 3, (pair, cpus)
                         result = reply.readline()
-                        assert result and references.setdefault(query, result) == result, (label, i)
+                        assert result and references.setdefault(query, result) == result, (pair.label, i)
                         if i >= 0 or args.include_warmups:
                             order = slot + 1 if args.fresh else session if separate_sessions else position
-                            writer.writerow([*workload.values(), i + 1, order, label, *[f"{ns / 1e6:.6f}" for ns in sample]])
+                            assigned = [getattr(pair, name) for name in affinity]
+                            durations = [f"{ns / 1e6:.6f}" for ns in sample]
+                            writer.writerow([*workload.values(), *assigned, i + 1, order, pair.label, *durations, *cpus])
                     output.flush()
                     workers.append(workers.pop(0))
             print("Compared", group, flush=True)
@@ -442,7 +500,9 @@ def main() -> None:
     parser.add_argument("--ignore", action="append", default=[], metavar="PATTERN", help="Apply a client ignore pattern to the fixture")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
-    parser.add_argument("--client-cpu", type=int, help="Run each Python worker on this logical CPU after server launch")
+    parser.add_argument("--client-cpu", type=int, action="append", help="Logical CPU for Python. Specify once or once per pair.")
+    parser.add_argument("--server-cpu", type=int, action="append", help="Logical CPU for Node. Specify once or once per pair.")
+    parser.add_argument("--trace-cpu", action="store_true", help="Record the Windows calling thread CPU at request, reply and completion")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
     parser.add_argument("--shuffle-seed", type=int, help="Shuffle the stream visit order with a fixed seed")
     parser.add_argument("--include-warmups", action="store_true", help="Include warmups with nonpositive round numbers")
@@ -454,12 +514,31 @@ def main() -> None:
     parser.add_argument("--interleave-live", action="store_true", help="Keep one MATLAB session per pair and rotate queries each round")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.trace_cpu and sys.platform != "win32":
+        parser.error("--trace-cpu requires Windows")
+
+    def assignments(cpus: list[int] | None) -> Sequence[int | None]:
+        if not cpus:
+            return [None] * len(args.pair)
+        if len(cpus) == 1:
+            return cpus * len(args.pair)
+        if len(cpus) != len(args.pair):
+            parser.error("Specify each CPU option once or once per --pair")
+        return cpus
+
+    # keep CPU assignments with each pair across launch and request rotations
+    pairs = [
+        BenchmarkPair(label, client, server, client_cpu, server_cpu)
+        for (label, client, server), client_cpu, server_cpu in zip(
+            args.pair, assignments(args.client_cpu), assignments(args.server_cpu), strict=True
+        )
+    ]
     if args.after_index and not (args.fresh and args.matlab):
         parser.error("--after-index requires --fresh and --matlab")
     if args.fresh:
         args.warmups = 0
     with args.output.open("w", encoding="utf-8", newline="") as output:
-        compare(args, output)
+        compare(args, pairs, output)
 
 
 if __name__ == "__main__":
@@ -481,7 +560,7 @@ if __name__ == "__main__":
             sys.argv[15],
             int(sys.argv[16]),
             int(sys.argv[17]),
-            int(sys.argv[18]) if sys.argv[18] else None,
+            sys.argv[18] == "cpu",
             sys.argv[19:],
         )
     else:

@@ -7,10 +7,11 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Collection, Iterable, KeysView
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import unquote, urlsplit
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
 
 
 _T = TypeVar("_T")
+_M_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\.m")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +75,6 @@ class MatlabSourceTable:
     """Bind the source records of one response to unique admitted files."""
 
     _DRIVE_URI = re.compile(r"^file:///[A-Za-z](?::|%3[aA])/")
-    _M_FILE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\.m")
     _PACKAGE = re.compile(r"(?:\+|%2[bB])([A-Za-z][A-Za-z0-9_]*)")
     _OPEN_KEYS = frozenset({"uri", "lifecycleState", "openVersion", "textUtf8Sha256"})
     _CLOSED_KEYS = frozenset({"uri", "lifecycleState", "rawByteSha256"})
@@ -105,7 +106,7 @@ class MatlabSourceTable:
         # reuse the decoded folder for ordinary M-files on an absolute Windows drive
         if os.name == "nt":
             parent, _, name = uri.rpartition("/")
-            if MatlabSourceTable._M_FILE.fullmatch(name):
+            if _M_FILE.fullmatch(name):
                 folder = MatlabSourceTable._folder_prefix(parent)
                 key = folder.key + os.path.normcase(name)
                 suffix = folder.packages + name
@@ -284,6 +285,53 @@ class _SparseDirectory:
         return parent == self.parent and len(names) <= self.count and len(self.missed.intersection(names)) * 2 > len(names)
 
 
+if sys.platform == "win32":
+
+    class _WindowsFileLookup:
+        """Look up exact names in an admitted directory without enumerating its other entries."""
+
+        def __init__(self) -> None:
+            import ctypes
+            from ctypes import wintypes
+
+            # keep the pointer-sized handles and function signatures local to this binding
+            kernel = ctypes.WinDLL("kernel32")
+            self._find = kernel.FindFirstFileW
+            self._find.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+            self._find.restype = wintypes.HANDLE
+            self._invalid = wintypes.HANDLE(-1).value
+            self._close = kernel.FindClose
+            self._close.argtypes = [wintypes.HANDLE]
+            self._close.restype = wintypes.BOOL
+
+        def resolve(self, directory: ResolvedWorkspacePath, names: set[str]) -> dict[str, ResolvedWorkspacePath]:
+            """Return ordinary M-files whose directory entries match the requested spelling."""
+            from ctypes import byref, wintypes
+
+            # restrict the search to one literal filename under the checked parent
+            info = wintypes.WIN32_FIND_DATAW()
+            paths = {}
+            for name in names:
+                if not _M_FILE.fullmatch(name):
+                    continue
+                path = os.path.join(directory.absolute_path, name)
+                handle = self._find(path, byref(info))
+                if handle == self._invalid:
+                    continue
+                self._close(handle)
+
+                # leave aliases, directories and links to full workspace resolution
+                if info.cFileName != name or info.dwFileAttributes & (stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    continue
+                resolved = os.path.join(directory.resolved_path, name)
+                paths[path] = ResolvedWorkspacePath(path, directory.folder, resolved)
+            return paths
+
+    @cache
+    def _windows_lookup() -> _WindowsFileLookup:
+        return _WindowsFileLookup()
+
+
 class MatlabSiblingResolver:
     """Choose a bounded directory scan or individual lookups for each group of Windows files."""
 
@@ -295,8 +343,8 @@ class MatlabSiblingResolver:
         self._sparse: _SparseDirectory | None = None
 
     def resolve(self, sources: MatlabSourceTable, resolve_folder: Callable[[str], str]) -> dict[str, ResolvedWorkspacePath]:
-        """Resolve ordinary siblings from fresh listings under the current workspace policy."""
-        if os.name != "nt" or len(sources.uris) < self._minimum:
+        """Resolve ordinary siblings from fresh directory entries under the current workspace policy."""
+        if sys.platform != "win32" or len(sources.uris) < self._minimum:
             return {}
 
         # group local paths before any filesystem access
@@ -314,12 +362,16 @@ class MatlabSiblingResolver:
             count = len(names)
             if count < self._minimum:
                 continue
-            sparse = self._sparse
-            if sparse is not None and sparse.prefer_individual_lookups(parent, names):
-                continue
             directory = self._ls._resolve_workspace_path(parent, require_exists=True, resolve_folder=resolve_folder)
             if isinstance(directory, str):
                 continue
+
+            # query scattered names directly when the same listing budget missed most of them
+            sparse = self._sparse
+            if sparse is not None and sparse.prefer_individual_lookups(parent, names):
+                paths.update(_windows_lookup().resolve(directory, names))
+                continue
+
             try:
                 with os.scandir(directory.absolute_path) as entries:
                     # bound directory work in proportion to the number of requested files
@@ -340,6 +392,7 @@ class MatlabSiblingResolver:
             # retain one bounded hint for lookup cost across requests
             if len(names) * 2 > count and len(names) <= self._MAX_RETAINED_NAMES:
                 self._sparse = _SparseDirectory(parent, count, frozenset(names))
+                paths.update(_windows_lookup().resolve(directory, names))
         return paths
 
 
