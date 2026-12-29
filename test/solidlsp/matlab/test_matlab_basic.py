@@ -185,7 +185,15 @@ class TestMatlabLanguageServerReferences:
         (tmp_path / caller).write_text(source, encoding="utf-8")
 
         with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(caller):
-            for name in (*names, names[0]):
+            # resolve a sibling before a new local function shadows another file
+            assert ls.request_definition(caller, 3, 12)[0]["relativePath"] == "scaleIt.m"
+            shadow = source.replace("scaleIt", "step9") + "function z = step9(x)\n    z = x;\nend\n"
+            ls.set_file_buffer_contents(caller, shadow)
+            definition = ls.request_definition(caller, 3, 12)
+            assert [(loc["relativePath"], loc["range"]["start"]) for loc in definition] == [(caller, {"line": 6, "character": 13})]
+
+            # remove the shadow and follow both external calls through each rename
+            for name in (names[2], *names):
                 text = source.replace("scaleIt", name)
                 ls.set_file_buffer_contents(caller, text)
                 line = text.splitlines()[3]

@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import os
+import random
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -28,7 +29,7 @@ BINDING_EXPRESSIONS = {
     "two_lines": "abs(v)\n        z = z + abs(1)",
 }
 CAPTURE_TARGET = ("capture-target", "capture-full-target")
-PATH_EDITS = ("path-cycle", "path-stream", "path-static")
+PATH_EDITS = ("path-cycle", "path-stream", "path-static", "path-shuffle")
 CAPTURE_NAVIGATION = ("capture-navigation", "capture-full-navigation", *PATH_EDITS, *CAPTURE_TARGET)
 CAPTURE_EDITS = ("capture-fresh", "capture-many", "capture-argument", "capture-deep", "capture-large", "capture-full")
 LOCAL_EDITS = (
@@ -274,12 +275,16 @@ def run_capture_target(ls: "MatlabLanguageServer", edits: str) -> None:
 def run_capture_navigation(ls: "MatlabLanguageServer", edits: str, count: int) -> None:
     """Time both request orders on a nested read in an edited or unchanged buffer."""
     path = "trial.m"
+    order = list(range(count - 1))
+    if edits == "path-shuffle":
+        random.Random(42).shuffle(order)
+
     with ls.open_file(path):
         print("ready", flush=True)
         for revision, _ in enumerate(sys.stdin, start=1):
-            # use consecutive names for the stream and the same sites in an unchanged file for the control
+            # repeat each name twice in the cycle and visit each name once in the other path workloads
             visits = 2 if edits == "path-cycle" else 1
-            index = (revision - 1) // visits % (count - 1)
+            index = order[(revision - 1) // visits % len(order)]
             callee = f"gain{index}" if edits in PATH_EDITS else "gain"
             row = 4 + index if edits == "path-static" else 4
             text = None if edits == "path-static" else capture_source(revision, edits, callee)
@@ -684,6 +689,7 @@ def compare(
     matlab: Path | None = None,
     folders: int = 1,
     edits: str = "",
+    record_warmups: bool = False,
 ) -> None:
     """Rotate the first worker and compare all result fields outside the timers."""
     from compare_matlab_references import temporary_project
@@ -739,7 +745,7 @@ def compare(
                 result = reply.readline()
                 assert result and (reference is None or reference == result), (label, i)
                 reference = result
-                if i >= 0:
+                if record_warmups or i >= 0:
                     writer.writerow([count, layout, i + 1, position, label, *[f"{sample[k]:.6f}" for k in metrics]])
             output.flush()
             workers.append(workers.pop(0))
@@ -772,6 +778,7 @@ def main() -> None:
             "Capture-navigation and capture-full-navigation alternate definition and reference order. "
             "Path-cycle rotates through external functions, with two edits per name and four warmup edits. "
             "Path-stream changes the callee every round. Path-static visits the same names without editing the caller. "
+            "Path-shuffle visits each external function once per pass in a fixed random order. "
             "Capture-target and capture-full-target compare the reference target with a separate definition lookup. "
             "Binding-exact inserts or removes a parent assignment in seven files. Binding-fresh changes each revision. "
             "Binding-large puts 500 assignments before the change. Binding-definitions follows the first read in each file. "
@@ -784,6 +791,7 @@ def main() -> None:
     parser.add_argument("--matlab", type=Path, help="Run built servers with a local MATLAB installation instead of the source harness")
     parser.add_argument("--folders", type=int, default=1, help="Number of packages in each live workspace")
     parser.add_argument("--rounds", type=int, default=32)
+    parser.add_argument("--record-warmups", action="store_true", help="Include the four warmups as rounds -3 through 0 in the CSV.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.edits in BINDING_EDITS and min(args.files) < len(BINDING_EXPRESSIONS) + int(args.edits == "binding-definitions"):
@@ -797,7 +805,7 @@ def main() -> None:
         writer.writerow(["files", "layout", "round", "position", "variant", *measurement_columns(args.matlab, args.edits)])
         layout = f"live-{args.folders}" if args.matlab else args.layout
         for count in args.files:
-            compare(args.pair, count, layout, args.rounds, output, args.matlab, args.folders, args.edits)
+            compare(args.pair, count, layout, args.rounds, output, args.matlab, args.folders, args.edits, args.record_warmups)
             print(f"Compared {args.rounds} rounds on {count} files ({layout})", flush=True)
 
 

@@ -1,5 +1,7 @@
 # First visits to new MATLAB functions
 
+See [consecutive lookups](matlab_lookup_stream.md) for the single-worker timing study.
+
 The [previous study](matlab_path_edits.md) measured 103.632 ms
 for an edit followed by a definition and a reference search on a
 new function name. This run measured **104.892 ms with the same
