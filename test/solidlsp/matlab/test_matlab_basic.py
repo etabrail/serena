@@ -128,28 +128,52 @@ class TestMatlabLanguageServerReferences:
     """Test find references functionality of the MATLAB language server."""
 
     def test_matlab_nested_capture(self, tmp_path: Path) -> None:
-        """Resolve a retained call across introduction and removal of its enclosing binding."""
+        """Resolve retained expressions across introduction and removal of a parent binding."""
         path = "trial.m"
-        call = "function y = trial(x)\n    y = inner(1);\n    function z = inner(v)\n        z = gain(v);\n    end\nend\n"
-        index = call.replace("    y = inner", "    gain = x;\n    y = inner")
-        (tmp_path / path).write_text(call, encoding="utf-8")
+        template = "function y = trial(x)\n    y = inner(1);\n    function z = inner(v)\n        z = {};\n    end\nend\n"
+        (tmp_path / path).write_text(template.format("gain(v)"), encoding="utf-8")
         (tmp_path / "gain.m").write_text("function z = gain(x)\n    z = 2*x;\nend\n", encoding="utf-8")
 
+        # specify additional read positions relative to the first assignment
+        cases = {
+            "gain(v)": [],
+            "gain(v).field": [],
+            "gain.v": [],
+            "gain(v); z = gain(v)": [(0, 25)],
+            "gain(v) % gain": [],
+            "gain([1 v])": [],
+            "gain(1:2)": [],
+            "gain(v)\n        z = z + gain(1)": [(1, 16)],
+        }
         with start_ls_context(LanguageServerId.MATLAB, repo_path=str(tmp_path)) as ls, ls.open_file(path):
-            # follow the same token to the function, the captured variable and the function again
-            for text, row, target, line, column in (
-                (call, 3, "gain.m", 0, 13),
-                (index, 4, path, 1, 4),
-                (call, 3, "gain.m", 0, 13),
-            ):
-                ls.set_file_buffer_contents(path, text)
-                declaration = ls.request_definition(path, row, 12)
-                assert [loc["relativePath"] for loc in declaration] == [target]
-                assert declaration[0]["range"]["start"] == {"line": line, "character": column}
-                refs = ls.request_references_with_status(target, line, column)
-                assert refs.coverage.status == "complete"
-                assert [loc["relativePath"] for loc in refs.locations] == [path]
-                assert refs.locations[0]["range"]["start"] == {"line": row, "character": 12}
+            for expression, extra in cases.items():
+                # follow the same token to the function, the captured variable and the function again
+                call = template.format(expression)
+                index = call.replace("    y = inner", "    gain = x;\n    y = inner")
+                reads_by_version = []
+                for text, row, target, line, column in (
+                    (call, 3, "gain.m", 0, 13),
+                    (index, 4, path, 1, 4),
+                    (call, 3, "gain.m", 0, 13),
+                ):
+                    ls.set_file_buffer_contents(path, text)
+                    declaration = ls.request_definition(path, row, 12)
+                    assert [loc["relativePath"] for loc in declaration] == [target], expression
+                    assert declaration[0]["range"]["start"] == {"line": line, "character": column}
+
+                    # collect exact reference locations from each resolved declaration
+                    refs = ls.request_references_with_status(target, line, column)
+                    assert refs.coverage.status == "complete"
+                    reads_by_version.append(
+                        [(r["relativePath"], r["range"]["start"]["line"], r["range"]["start"]["character"]) for r in refs.locations]
+                    )
+
+                # check both sets of direct reads and restoration of the original workspace result
+                before, captured, restored = reads_by_version
+                assert captured == [(path, 4, 12), *((path, 4 + offset, col) for offset, col in extra)], expression
+                assert restored == before, expression
+                if expression != "gain.v":
+                    assert before == [(path, 3, 12), *((path, 3 + offset, col) for offset, col in extra)], expression
 
     def test_matlab_extract_and_inline_local(self, tmp_path: Path) -> None:
         """Find the current definition and reads across unsaved extraction and inlining."""

@@ -1,5 +1,7 @@
 # MATLAB nested bindings after an edit
 
+The [follow-up study](matlab_binding_expressions.md) covers the 14 deferred edits.
+
 Introducing or removing a parent variable changed how MATLAB
 resolved a retained nested read. In the original slow case the
 median time from the edit to the first symbol fell from **24.130

@@ -17,6 +17,16 @@ if TYPE_CHECKING:
     from solidlsp.language_servers.matlab_language_server import MatlabLanguageServer
 
 STRUCTURAL_EDITS = ("structure", "grow", "shrink", "grow-large", "block", "new-block", "undo", "nested-body", "loop")
+BINDING_EDITS = ("binding-exact", "binding-fresh", "binding-large", "binding-definitions")
+BINDING_EXPRESSIONS = {
+    "result_field": "abs(v).field",
+    "dotted": "abs.v",
+    "same_line": "abs(v); z = abs(v)",
+    "comment": "abs(v) % abs",
+    "vector": "abs([1 v])",
+    "range": "abs(1:2)",
+    "two_lines": "abs(v)\n        z = z + abs(1)",
+}
 CAPTURE_TARGET = ("capture-target", "capture-full-target")
 CAPTURE_NAVIGATION = ("capture-navigation", "capture-full-navigation", *CAPTURE_TARGET)
 CAPTURE_EDITS = ("capture-fresh", "capture-many", "capture-argument", "capture-deep", "capture-large", "capture-full")
@@ -32,7 +42,7 @@ LOCAL_EDITS = (
     "local-capture",
 )
 REPLACEMENTS = ("replace", "replace-large", "replace-span", *LOCAL_EDITS, *CAPTURE_EDITS, *CAPTURE_NAVIGATION)
-NESTED_EDITS = (*REPLACEMENTS, "format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
+NESTED_EDITS = (*BINDING_EDITS, *REPLACEMENTS, "format", "fresh", "rename", "literal", "fresh-large", *STRUCTURAL_EDITS)
 DISK_LAYOUT_EDITS = ("disk-indent", "disk-format", "disk-format-large")
 DISK_EDITS = ("disk-capture", "disk-local", "disk-replace", "disk", "disk-large", "disk-rename", *DISK_LAYOUT_EDITS)
 VISIT_EDITS = ("visit", "visit-body", "visit-large")
@@ -128,6 +138,80 @@ def replacement_source(name: str, edits: str, revision: int) -> str:
         source = source.replace("y = advanceState(x);", "y = x;").replace("z = v + 1;", "z = abs(v);")
         body = body.replace("offset", "abs") + "\n    y = advanceState(1);"
     return source.replace("    function z", f"    {body}\n    function z")
+
+
+def binding_source(name: str, expression: str, revision: int, edits: str) -> str:
+    """Change a parent binding and retain the complete child expression."""
+    prefix = "    y = x + 1;\n" * 500 if edits == "binding-large" else ""
+    if edits in ("binding-exact", "binding-definitions"):
+        variable = "gain" if edits == "binding-definitions" else "abs"
+        expression = expression.replace("abs", variable)
+        assignment = f"    {variable} = x;\n" if revision % 2 == 0 else ""
+    else:
+        target = "abs" if revision % 2 == 0 else "y"
+        assignment = f"    {target} = x + {revision};\n"
+    return (
+        f"function y = {name}(x)\n{prefix}{assignment}    y = inner(x);\n"
+        f"    function z = inner(v)\n        z = {expression};\n    end\nend\n"
+    )
+
+
+def run_binding_edits(ls: "MatlabLanguageServer", names: list[str], edits: str) -> None:
+    """Time the first nested symbol or definition on one open file per expression."""
+    from solidlsp.ls import SymbolQuery
+    from solidlsp.symbol_source import OpenSourceEvidence
+
+    with ExitStack() as stack:
+        # open each expression once and retain the same qualified query
+        workloads = []
+        for label, qualified in zip(BINDING_EXPRESSIONS, names, strict=False):
+            package, part, name = qualified.split(".")
+            relative = str(Path(f"+{package}") / f"+{part}" / f"{name}.m")
+            buffer = stack.enter_context(ls.open_file(relative))
+            target = f"{qualified}/inner"
+            query = SymbolQuery(scope_kind="workspace", selector=ls.parse_symbol_query_selector("/" + target))
+            workloads.append((label, relative, name, buffer, target, query))
+        print("ready", flush=True)
+
+        # rotate the first file and alternate removal with introduction
+        for revision, _ in enumerate(sys.stdin, start=1):
+            samples = {}
+            results = []
+            for label, relative, name, buffer, target, query in workloads:
+                text = binding_source(name, BINDING_EXPRESSIONS[label], revision, edits)
+                start = perf_counter_ns()
+                ls.set_file_buffer_contents(relative, text)
+                if edits == "binding-definitions":
+                    bound = revision % 2 == 0
+                    definition = ls.request_definition_with_status(relative, 4 if bound else 3, 12)
+                    samples[label] = (perf_counter_ns() - start) / 1e6
+
+                    # follow the first read to the parent assignment or to the external function
+                    assert definition.status == "resolved" and len(definition.locations) == 1, definition
+                    loc = definition.locations[0]
+                    pos = loc["range"]["start"]
+                    expected = (relative, 1, 4) if bound else ("gain.m", 0, 13)
+                    assert (loc["relativePath"], pos["line"], pos["character"]) == expected, definition
+                    results.append(definition)
+                    continue
+
+                reply = ls.request_symbol_query(query)
+                samples[label] = (perf_counter_ns() - start) / 1e6
+
+                # check the revision and the exact nested declaration in the edited buffer
+                assert reply.coverage.status == "complete" and len(reply.matched_root_ids) == 1
+                assert len(reply.files) == 1
+                file = reply.files[0]
+                evidence = file.snapshot.evidence
+                assert isinstance(evidence, OpenSourceEvidence) and evidence.open_version == buffer.version
+                assert [s.qualified_name for s in file.symbols] == [target]
+                selection = file.symbols[0].selection_range
+                row = text.splitlines().index("    function z = inner(v)")
+                assert selection == {"start": {"line": row, "character": 17}, "end": {"line": row, "character": 22}}
+                results.append(reply)
+            workloads.append(workloads.pop(0))
+            print(json.dumps(samples))
+            print(repr(results), flush=True)
 
 
 def capture_source(revision: int, edits: str) -> str:
@@ -505,6 +589,9 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
             ls.start()
             first = ls.request_symbol_query(catalog)
             assert first.coverage.status == "complete" and len(first.files) == count
+            if edits in BINDING_EDITS:
+                run_binding_edits(ls, names, edits)
+                return
             if edits in CAPTURE_TARGET:
                 run_capture_target(ls, edits)
                 return
@@ -561,6 +648,8 @@ def run_live_worker(root: Path, server: Path, count: int, matlab: Path, folders:
 def measurement_columns(matlab: Path | None, edits: str) -> tuple[str, ...]:
     """Select timings for the live or pre-indexed workload."""
     if matlab:
+        if edits in BINDING_EDITS:
+            return tuple(BINDING_EXPRESSIONS)
         if edits in CAPTURE_TARGET:
             return ("separate_remove", "separate_add", "target_remove", "target_add")
         if edits in CAPTURE_NAVIGATION:
@@ -597,12 +686,19 @@ def compare(
         if matlab:
             if edits in CAPTURE_NAVIGATION:
                 (root / "trial.m").write_text(capture_source(0, edits), encoding="utf-8")
+            if edits in CAPTURE_NAVIGATION or edits == "binding-definitions":
                 (root / "gain.m").write_text("function z = gain(x)\n    z = 2*x;\nend\n", encoding="utf-8")
-            for qualified in live_names(count - 2 if edits in CAPTURE_NAVIGATION else count, folders):
+            expressions = tuple(BINDING_EXPRESSIONS.values())
+            reserved = 2 if edits in CAPTURE_NAVIGATION else int(edits == "binding-definitions")
+            for index, qualified in enumerate(live_names(count - reserved, folders)):
                 package, part, name = qualified.split(".")
                 folder = root / f"+{package}" / f"+{part}"
                 folder.mkdir(parents=True, exist_ok=True)
-                (folder / f"{name}.m").write_text(disk_function(name, edits), encoding="utf-8")
+                if edits in BINDING_EDITS and index < len(expressions):
+                    content = binding_source(name, expressions[index], 0, edits)
+                else:
+                    content = disk_function(name, edits)
+                (folder / f"{name}.m").write_text(content, encoding="utf-8")
         workers = []
         for label, client, server in pairs:
             # load each checkout in a separate interpreter using the same dependencies
@@ -658,6 +754,8 @@ def main() -> None:
             "Capture-large adds 500 assignments. Capture-full uses a vector subscript. "
             "Capture-navigation and capture-full-navigation alternate definition and reference order. "
             "Capture-target and capture-full-target compare the reference target with a separate definition lookup. "
+            "Binding-exact inserts or removes a parent assignment in seven files. Binding-fresh changes each revision. "
+            "Binding-large puts 500 assignments before the change. Binding-definitions follows the first read in each file. "
             "Disk-rename starts with an indexed nested function. Disk-indent changes only indentation. "
             "Format also changes blank lines and comments in an open file. Disk-format does the same on disk. "
             "Visit adds a nested function before discard. Visit-body changes only a literal. "
@@ -669,6 +767,8 @@ def main() -> None:
     parser.add_argument("--rounds", type=int, default=32)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.edits in BINDING_EDITS and min(args.files) < len(BINDING_EXPRESSIONS) + int(args.edits == "binding-definitions"):
+        parser.error("Binding edits use seven callers. Binding-definitions also needs an external function file.")
     if args.edits in CAPTURE_NAVIGATION and min(args.files) < 2:
         parser.error("Capture navigation needs a caller and a separate function file.")
     if args.edits in (*NESTED_EDITS, *VISIT_EDITS, *DISK_EDITS) and not args.matlab:
