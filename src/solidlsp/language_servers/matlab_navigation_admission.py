@@ -35,7 +35,7 @@ class MatlabNavigationAdmission:
         authorities = language_server._get_configured_unc_authorities()
         resolve_folder = cache(ResolvedWorkspacePath.resolve_folder)
 
-        nearby = files.sources.resolve_siblings(language_server, resolve_folder)
+        nearby = language_server.navigation_siblings.resolve(files.sources, resolve_folder)
 
         def resolve(uri: str) -> ResolvedWorkspacePath | DroppedLocationReason:
             record = files.sources.record(uri)

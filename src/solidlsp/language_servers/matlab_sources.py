@@ -186,50 +186,6 @@ class MatlabSourceTable:
         """Exact wire identities for coverage checks before project filtering."""
         return self._records.keys()
 
-    def resolve_siblings(
-        self, language_server: MatlabLanguageServer, resolve_folder: Callable[[str], str], *, full_catalog: bool = False
-    ) -> dict[str, ResolvedWorkspacePath]:
-        """Resolve ordinary sibling files from one Windows directory listing per response."""
-        # a full catalog usually requests most files in each package
-        min_siblings = 4 if full_catalog else 16
-        if os.name != "nt" or len(self.uris) < min_siblings or not language_server.config.is_project_trusted:
-            return {}
-
-        # group local paths before any filesystem access
-        groups: dict[str, set[str]] = {}
-        for uri in self.uris:
-            record = self.record(uri)
-            if record.authority or record.path.startswith("\\\\"):
-                continue
-            parent, name = os.path.split(record.path)
-            groups.setdefault(parent, set()).add(name)
-
-        # check the parent first and leave reparse points and alternate spellings to the individual resolver
-        paths: dict[str, ResolvedWorkspacePath] = {}
-        for parent, names in groups.items():
-            if len(names) < min_siblings:
-                continue
-            directory = language_server._resolve_workspace_path(parent, require_exists=True, resolve_folder=resolve_folder)
-            if isinstance(directory, str):
-                continue
-            try:
-                with os.scandir(directory.absolute_path) as entries:
-                    # bound directory work in proportion to the number of requested files
-                    for entry in islice(entries, 32 * len(names)):
-                        if entry.name not in names or not entry.is_file(follow_symlinks=False):
-                            continue
-                        if entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                            continue
-                        resolved = os.path.join(directory.resolved_path, entry.name)
-                        paths[entry.path] = ResolvedWorkspacePath(entry.path, directory.folder, resolved, entry)
-                        names.remove(entry.name)
-                        if not names:
-                            break
-            except OSError:
-                # a directory can permit access to individual files without listing permission
-                continue
-        return paths
-
     def resolve_paths(self, resolve: Callable[[str], _T], *, parallel_threshold: int) -> list[_T]:
         """Resolve paths in ordered batches for one response."""
         uris = list(self.uris)
@@ -313,6 +269,78 @@ class MatlabSourceTable:
             except (ValueError, OSError) as exc:
                 raise SolidLSPException(f"Invalid {method} response: sources[{idx}]: {exc}") from exc
         return parsed
+
+
+@dataclass(frozen=True, slots=True)
+class _SparseDirectory:
+    """Names that a bounded listing could not resolve in one directory."""
+
+    parent: str
+    count: int
+    missed: frozenset[str]
+
+    def prefer_individual_lookups(self, parent: str, names: set[str]) -> bool:
+        """Skip a scan only if its budget cannot grow and most requested names were misses."""
+        return parent == self.parent and len(names) <= self.count and len(self.missed.intersection(names)) * 2 > len(names)
+
+
+class MatlabSiblingResolver:
+    """Choose a bounded directory scan or individual lookups for each group of Windows files."""
+
+    _MAX_RETAINED_NAMES = 128
+
+    def __init__(self, language_server: MatlabLanguageServer, *, minimum: int = 4) -> None:
+        self._ls = language_server
+        self._minimum = minimum
+        self._sparse: _SparseDirectory | None = None
+
+    def resolve(self, sources: MatlabSourceTable, resolve_folder: Callable[[str], str]) -> dict[str, ResolvedWorkspacePath]:
+        """Resolve ordinary siblings from fresh listings under the current workspace policy."""
+        if os.name != "nt" or len(sources.uris) < self._minimum:
+            return {}
+
+        # group local paths before any filesystem access
+        groups: dict[str, set[str]] = {}
+        for uri in sources.uris:
+            record = sources.record(uri)
+            if record.authority or record.path.startswith("\\\\"):
+                continue
+            parent, name = os.path.split(record.path)
+            groups.setdefault(parent, set()).add(name)
+
+        # check the parent first and leave reparse points and alternate spellings to the individual resolver
+        paths: dict[str, ResolvedWorkspacePath] = {}
+        for parent, names in groups.items():
+            count = len(names)
+            if count < self._minimum:
+                continue
+            sparse = self._sparse
+            if sparse is not None and sparse.prefer_individual_lookups(parent, names):
+                continue
+            directory = self._ls._resolve_workspace_path(parent, require_exists=True, resolve_folder=resolve_folder)
+            if isinstance(directory, str):
+                continue
+            try:
+                with os.scandir(directory.absolute_path) as entries:
+                    # bound directory work in proportion to the number of requested files
+                    for entry in islice(entries, 32 * count):
+                        if entry.name not in names or not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        resolved = os.path.join(directory.resolved_path, entry.name)
+                        paths[entry.path] = ResolvedWorkspacePath(entry.path, directory.folder, resolved, entry)
+                        names.remove(entry.name)
+                        if not names:
+                            break
+            except OSError:
+                # a directory can permit access to individual files without listing permission
+                continue
+
+            # retain one bounded hint for lookup cost across requests
+            if len(names) * 2 > count and len(names) <= self._MAX_RETAINED_NAMES:
+                self._sparse = _SparseDirectory(parent, count, frozenset(names))
+        return paths
 
 
 class MatlabSourceViews:

@@ -2073,18 +2073,13 @@ def test_matlab_source_table_preserves_spelling_and_keys_across_folders(tmp_path
             assert MatlabSourceTable.checked_file_key(uri) == os.path.normcase(str(file))
 
 
-def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: pathlib.Path) -> None:
-    """Keep wire order and apply file-level ignores and existence checks on each query."""
-    import pathspec
-
-    ls, server, root = _setup_refs_with_status_server(tmp_path, ignored_paths=["group/caller3.m"])
-    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
-    del cast(Any, ls).is_ignored_path
+def _setup_sibling_references(root: pathlib.Path, server: Mock, count: int) -> list[pathlib.Path]:
+    """Set up a reference response with callers in reverse order in one subdirectory."""
     target = root / "foo.m"
     target.write_bytes(b"function foo()\nend\n")
     group = root / "group"
     group.mkdir()
-    callers = [group / f"caller{i}.m" for i in reversed(range(20))]
+    callers = [group / f"caller{i}.m" for i in reversed(range(count))]
     files: list[dict[str, Any]] = [
         {"revision": _v6_closed_source(target), "entities": [_v6_symbol_entity("target", target, "foo")], "sites": []}
     ]
@@ -2107,25 +2102,44 @@ def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: 
         "skippedFiles": [],
         "unresolvedCandidates": [],
     }
+    return callers
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_matlab_sibling_references_follow_project_rules_and_deletions(tmp_path: pathlib.Path, trusted: bool) -> None:
+    """Keep wire order and apply file-level ignores and existence checks on each query."""
+    from dataclasses import replace
+
+    import pathspec
+
+    ls, server, root = _setup_refs_with_status_server(tmp_path, ignored_paths=["group/caller3.m"])
+    ls.config = replace(ls.config, is_project_trusted=trusted)
+    ls._ignore_spec = pathspec.PathSpec.from_lines(pathspec.patterns.GitWildMatchPattern, ls.config.ignored_paths)
+    del cast(Any, ls).is_ignored_path
+    callers = _setup_sibling_references(root, server, 20)
     first = ls.request_references_with_status("foo.m", 0, 9)
     expected = [p.name for p in callers if p.name != "caller3.m"]
     assert [os.path.basename(loc["relativePath"]) for loc in first.locations] == expected
     assert [item.reason for item in first.coverage.dropped_locations] == ["ignored_path"]
 
-    callers[0].unlink()
-    second = ls.request_references_with_status("foo.m", 0, 9)
-    assert [os.path.basename(loc["relativePath"]) for loc in second.locations] == expected[1:]
-    assert sorted(item.reason for item in second.coverage.dropped_locations) == ["ignored_path", "nonexistent_path"]
+    # remove one caller and then most callers while keeping the ignored file
+    for missing in (callers[:1], callers[:12]):
+        for path in missing:
+            path.unlink()
+        second = ls.request_references_with_status("foo.m", 0, 9)
+        assert [os.path.basename(loc["relativePath"]) for loc in second.locations] == expected[len(missing) :]
+        assert sorted(item.reason for item in second.coverage.dropped_locations) == ["ignored_path"] + ["nonexistent_path"] * len(missing)
 
-    # restore the same file and alternate between two spellings of its URI
-    callers[0].write_bytes(b"foo();\n")
-    original = callers[0].as_uri()
-    escaped = original.replace("/caller", "/%63aller")
-    for spelling in (escaped, original, escaped):
-        files[1]["revision"]["uri"] = spelling
-        restored = ls.request_references_with_status("foo.m", 0, 9)
-        assert [os.path.basename(loc["relativePath"]) for loc in restored.locations] == expected
-        assert [item.reason for item in restored.coverage.dropped_locations] == ["ignored_path"]
+        # restore every missing file and alternate between two spellings of the first URI
+        for path in missing:
+            path.write_bytes(b"foo();\n")
+        original = callers[0].as_uri()
+        escaped = original.replace("/caller", "/%63aller")
+        for spelling in (escaped, original, escaped):
+            server.send_request.return_value["files"][1]["revision"]["uri"] = spelling
+            restored = ls.request_references_with_status("foo.m", 0, 9)
+            assert [os.path.basename(loc["relativePath"]) for loc in restored.locations] == expected
+            assert [item.reason for item in restored.coverage.dropped_locations] == ["ignored_path"]
 
 
 def test_matlab_reference_runs_follow_edits_and_admission(tmp_path: pathlib.Path) -> None:

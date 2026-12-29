@@ -50,6 +50,7 @@ def make_project(
     mixed: bool = False,
     sweep: bool = False,
     stream: int = 0,
+    second_spread_over: int = 0,
 ) -> None:
     """Write the target, its callers, optional test scripts and unrelated functions."""
     root.mkdir()
@@ -64,7 +65,9 @@ def make_project(
     extra_targets = stream_names(stream)[1:]
     for target in extra_targets:
         (root / f"{target}.m").write_bytes(f"function y = {target}(x)\n    y = x + 1;\nend\n".encode())
+    second: set[int] = set()
     if alternate:
+        second = set(caller_indices(callers, second_spread_over))
         (root / "second.m").write_bytes(b"function y = second(x)\n    y = x + 2;\nend\n")
     for i in range(files + 1):
         name = f"caller{i:04}" if i else "callee"
@@ -74,7 +77,10 @@ def make_project(
             body = "    folder = fileparts(mfilename('fullpath'));\n    y = x + numel(folder);\n    clear('folder');\n"
         if stream and i in selected:
             body += "".join(f"{indent}y = {target}(x);\n" * sites for target in extra_targets)
-        if alternate and i in selected:
+        if i in second:
+            # place the second call at the same offset in shared and separate callers
+            if i not in selected:
+                body = "\n" * sites
             body += f"{indent}y = second(x);\n" * sites
         source = f"function y = {name}(x)\n{body}end\n"
         if impact and i == 0:
@@ -101,6 +107,8 @@ def run_worker(
     sweep: bool = False,
     cold: str = "reuse",
     stream: int = 0,
+    second_spread_over: int = 0,
+    client_cpu: int | None = None,
     ignored_paths: list[str] | None = None,
 ) -> None:
     """Measure requests through one server instance."""
@@ -186,7 +194,7 @@ def run_worker(
                 queries = []
                 targets = sweep_callers(spread_over) if sweep else {"callee": caller_indices(callers, spread_over)}
                 if alternate:
-                    targets["second"] = targets["callee"]
+                    targets["second"] = caller_indices(callers, second_spread_over)
                 if stream:
                     targets = dict.fromkeys(stream_names(stream), targets["callee"])
                 for position, (name, indices) in enumerate(targets.items()):
@@ -197,6 +205,12 @@ def run_worker(
                         (f"caller{i:04}", offset + line, i + 7 if vary_columns else 8) for i in indices for line in range(1, sites + 1)
                     ]
                     queries.append((name, target, expected))
+            # restrict only the Python worker after the server starts
+            if client_cpu is not None:
+                import psutil
+
+                psutil.Process().cpu_affinity([client_cpu])
+
             send = ls.server.send_request
             rpc_ns = 0
 
@@ -299,12 +313,20 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
         workload["target"] = ""
     if args.ignore:
         workload["ignored_paths"] = json.dumps(args.ignore)
+    if args.client_cpu is not None:
+        workload["client_cpu"] = args.client_cpu
     if args.mixed:
         workload["mixed"] = 1
     if args.spread:
         workload["spread"] = 1
-    if args.alternate:
+    alternate = args.alternate or args.alternate_layouts
+    spread_second = not args.spread if args.alternate_layouts else args.spread
+    second_spread_over = args.files if spread_second else 0
+    if alternate:
         workload["alternate"] = 1
+        if args.alternate_layouts:
+            workload["spread"] = int(args.spread)
+            workload["target"] = ""
     workload["vary_columns"] = int(args.vary_columns)
     workload["trusted"] = int(not args.untrusted)
     gc_columns = ["gc0_ms", "gc1_ms", "gc2_ms"] if args.trace_gc else []
@@ -320,11 +342,12 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
             args.local_seeds,
             args.indirect,
             args.vary_columns,
-            args.alternate,
+            alternate,
             args.spread,
             args.mixed,
             args.sweep,
             args.stream,
+            second_spread_over,
         )
         # start fresh workers sequentially so a competitor cannot index during the timed request
         separate_sessions = args.matlab and not args.interleave_live
@@ -353,11 +376,13 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         "untrusted" if args.untrusted else "trusted",
                         "vary" if args.vary_columns else "fixed",
                         "gc" if args.trace_gc else "plain",
-                        "alternate" if args.alternate else "repeat",
+                        "alternate" if alternate else "repeat",
                         str(args.files if args.spread or args.sweep else 0),
                         "sweep" if args.sweep else "fixed",
                         "indexed" if args.after_index else "fresh" if args.fresh else "reuse",
                         str(args.stream),
+                        str(second_spread_over),
+                        str(args.client_cpu) if args.client_cpu is not None else "",
                         *args.ignore,
                     ]
                     worker = stack.enter_context(
@@ -379,7 +404,10 @@ def compare(args: argparse.Namespace, output: TextIO) -> None:
                         query = visit_order[i % args.stream]
                         workload["target"] = names[query]
                     else:
-                        query = i % 2 if args.alternate else 0
+                        query = i % 2 if alternate else 0
+                        if args.alternate_layouts:
+                            workload["spread"] = int(spread_second if query else args.spread)
+                            workload["target"] = "second" if query else "callee"
                     for position, (label, request, reply) in enumerate(workers, start=1):
                         print(query, file=request, flush=True)
                         sample = json.loads(reply.readline())
@@ -406,11 +434,15 @@ def main() -> None:
     operation.add_argument("--sweep", action="store_true", help="Rotate one to four spread callers per target in one workspace")
     operation.add_argument("--stream", type=int, default=0, metavar="N", help="Cycle through N distinct functions called by the same files")
     operation.add_argument("--alternate", action="store_true", help="Alternate two targets with distinct sites in the same callers")
+    operation.add_argument(
+        "--alternate-layouts", action="store_true", help="Alternate clustered and spread callers. Use --spread to reverse the layouts."
+    )
     operation.add_argument("--impact", action="store_true", help="Add a test script per caller and trace impact from callee")
     parser.add_argument("--indirect", action="store_true", help="Call each wrapper through feval in the test scripts for --impact")
     parser.add_argument("--ignore", action="append", default=[], metavar="PATTERN", help="Apply a client ignore pattern to the fixture")
     parser.add_argument("--untrusted", action="store_true", help="Apply the path checks for an untrusted project")
     parser.add_argument("--local-seeds", type=int, default=0, help="Additional named local functions in callee.m for --impact")
+    parser.add_argument("--client-cpu", type=int, help="Run each Python worker on this logical CPU after server launch")
     parser.add_argument("--trace-gc", action="store_true", help="Measure Python collection time by generation in each request")
     parser.add_argument("--shuffle-seed", type=int, help="Shuffle the stream visit order with a fixed seed")
     parser.add_argument("--include-warmups", action="store_true", help="Include warmups with nonpositive round numbers")
@@ -448,7 +480,9 @@ if __name__ == "__main__":
             sys.argv[14] == "sweep",
             sys.argv[15],
             int(sys.argv[16]),
-            sys.argv[17:],
+            int(sys.argv[17]),
+            int(sys.argv[18]) if sys.argv[18] else None,
+            sys.argv[19:],
         )
     else:
         main()

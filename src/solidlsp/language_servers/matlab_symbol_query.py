@@ -16,7 +16,7 @@ from solidlsp import ls_types
 from solidlsp.language_servers.matlab_diagnostics import MatlabFileDiagnostics
 from solidlsp.language_servers.matlab_navigation_files import validate_lsp_range
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorEncoder
-from solidlsp.language_servers.matlab_sources import MatlabSourceTable
+from solidlsp.language_servers.matlab_sources import MatlabSiblingResolver, MatlabSourceTable
 from solidlsp.ls import (
     CatalogSymbolRecord,
     ResolvedWorkspacePath,
@@ -582,7 +582,7 @@ class MatlabSymbolQuery:
         ls = self._ls
         configured_unc = ls._get_configured_unc_authorities()
         siblings = {}
-        if self._query.scope_kind == "workspace":
+        if self._query.scope_kind == "workspace" and self._trusted:
             query = self._query
             full_catalog = (
                 isinstance(query.selector, SymbolQueryAllSelector)
@@ -590,7 +590,8 @@ class MatlabSymbolQuery:
                 and query.include_kinds is None
                 and query.exclude_kinds is None
             )
-            siblings = table.resolve_siblings(ls, cache(ResolvedWorkspacePath.resolve_folder), full_catalog=full_catalog)
+            resolver = MatlabSiblingResolver(ls, minimum=4 if full_catalog else 16)
+            siblings = resolver.resolve(table, cache(ResolvedWorkspacePath.resolve_folder))
 
         def resolve(uri: str) -> _ResolvedSource | DroppedReferenceLocation | None:
             # check the authority before probing the file system

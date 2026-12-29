@@ -34,6 +34,7 @@ import zipfile
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, ClassVar, Final, Literal, cast
 from urllib.parse import urlparse
 
@@ -48,7 +49,7 @@ from solidlsp.language_servers.matlab_mutation_policy import MatlabMutationPolic
 from solidlsp.language_servers.matlab_navigation import MatlabAuthoritativeNavigation
 from solidlsp.language_servers.matlab_navigation_files import ReferenceFormat
 from solidlsp.language_servers.matlab_selectors import MatlabSelectorParser
-from solidlsp.language_servers.matlab_sources import MatlabSourceTable, MatlabSourceViews
+from solidlsp.language_servers.matlab_sources import MatlabSiblingResolver, MatlabSourceTable, MatlabSourceViews
 from solidlsp.language_servers.matlab_symbol_query import MatlabSymbolQuery
 from solidlsp.language_servers.matlab_targets import MatlabTargets
 from solidlsp.language_servers.matlab_test_impact import MatlabAuthoritativeTestImpact
@@ -957,6 +958,11 @@ class MatlabLanguageServer(SolidLanguageServer):
         """Return the source-bound MATLAB mutation planner for an active session."""
         self._require_protocol_session()
         return MatlabAuthoritativeMutations(self)
+
+    @cached_property
+    def navigation_siblings(self) -> MatlabSiblingResolver:
+        """Choose sibling lookups for this project's navigation requests."""
+        return MatlabSiblingResolver(self)
 
     def get_authoritative_navigation(self) -> AuthoritativeNavigation:
         """Return the MATLAB navigation provider for an active session."""

@@ -1,5 +1,7 @@
 # MATLAB reference entity rows
 
+See [MATLAB navigation across sibling files](matlab_sibling_lookups.md) for the cost of workspace path checks.
+
 With 128 caller files in MATLAB R2026b, the final pair cut median
 repeat latency **13.3%**, from **12.252 to 10.628 ms**. It won 259
 of 288 repeat rounds. First visits to a name took 8.7% less time.

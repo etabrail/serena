@@ -22,7 +22,12 @@ from solidlsp.ls import (
 )
 from solidlsp.ls_exceptions import SolidLSPException, StaleSymbolSourceError
 from solidlsp.navigation import BoundNameTarget, NamedNavigationSelector
-from test.solidlsp.matlab.test_matlab_adapter import _make_closed_source_record, _setup_refs_with_status_server, _v6_symbol_entity
+from test.solidlsp.matlab.test_matlab_adapter import (
+    _make_closed_source_record,
+    _setup_refs_with_status_server,
+    _setup_sibling_references,
+    _v6_symbol_entity,
+)
 
 
 @pytest.mark.parametrize(
@@ -229,6 +234,34 @@ def _link_directory(alias: Path, root: Path) -> None:
         if os.name != "nt":
             pytest.skip("Cannot create a workspace alias")
         subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("redirect", ["file", "directory"])
+def test_untrusted_references_recheck_links_inside_the_workspace(tmp_path: Path, redirect: str) -> None:
+    """Reject a caller reached through a new link even when its target stays in the workspace."""
+    ls, server, root = _setup_refs_with_status_server(tmp_path)
+    ls.config = replace(ls.config, is_project_trusted=False)
+    callers = _setup_sibling_references(root, server, 8)
+    first = ls.request_references_with_status("foo.m", 0, 9)
+    assert [loc["relativePath"] for loc in first.locations] == [str(path.relative_to(root)) for path in callers]
+
+    # keep the same lexical paths and file contents
+    if redirect == "directory":
+        group = callers[0].parent
+        original = group.rename(root / "original")
+        _link_directory(group, original)
+        expected = []
+    else:
+        original = callers[0].rename(root / callers[0].name)
+        try:
+            callers[0].symlink_to(original)
+        except OSError:
+            pytest.skip("Cannot create a file symlink")
+        expected = callers[1:]
+
+    second = ls.request_references_with_status("foo.m", 0, 9)
+    assert [loc["relativePath"] for loc in second.locations] == [str(path.relative_to(root)) for path in expected]
+    assert [drop.reason for drop in second.coverage.dropped_locations] == ["outside_repository"] * (len(callers) - len(expected))
 
 
 @pytest.mark.parametrize("count", [4, 20])
