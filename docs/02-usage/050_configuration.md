@@ -1034,6 +1034,10 @@ The command `serena download-ls-dependencies matlab` installs and SHA-256-verifi
 Serena does not discover installed VS Code extensions or download VSIX packages.
 For step-by-step setup and capability usage, see the [MATLAB Quickstart Guide](../03-special-guides/matlab_quickstart.md).
 
+With `auto` or `full` synchronization, Serena reports P-code changes (`.p` and `.P`) in the project and additional workspace folders.
+MATLAB uses these events to refresh name resolution. Serena excludes P-code from source discovery and text buffers.
+In trusted projects, each P-code symlink can change which file MATLAB selects. Serena reports each link under its own name.
+
 Symbol searches and file overviews expose `result.coverage` in the Python retrieval API.
 In the REPL, use `collection.query_result.coverage`.
 Check `coverage.status` before treating a match as unique.

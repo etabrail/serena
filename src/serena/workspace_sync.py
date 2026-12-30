@@ -65,6 +65,7 @@ class _Entry:
     link: bool
     directory: bool
     source: _TrackedSourceFile | None = None
+    tracking_key: str | None = None
     children: dict[str, "_Entry"] = field(default_factory=dict)
     active: bool = True
 
@@ -133,7 +134,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         if root.owners:
             if directory:
                 return not all(s.is_ignored_dirname(path.name) for s in root.owners)
-            return any(s.get_source_fn_matcher().is_relevant_file(str(path)) for s in root.owners)
+            return any(s.get_source_fn_matcher().is_watched_file(str(path)) for s in root.owners)
         return not self._project._is_ignored_relative_path(str(path.relative_to(root.path)), is_file=not directory)
 
     def _watch_script(self, root: _Root, path: Path) -> bool:
@@ -213,7 +214,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             return
 
         # a stream already open at discovery may coalesce further writes until its last close.
-        key = os.path.normcase(str(resolved))
+        key = self._notifier.tracking_key(path, resolved)
         previous = self._baseline.get(key)
         signature = (info.st_mtime_ns, info.st_size)
         observed_write = previous is not None and previous.identity == (entry.device, entry.number) and previous.stat_sig != signature
@@ -233,6 +234,8 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             signature,
             (entry.device, entry.number),
         )
+        # keep the original key if the configured languages change before removal
+        entry.tracking_key = key
         self._candidates[key].add(entry)
         self._dirty.add(key)
 
@@ -265,8 +268,8 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._paths[entry.path].remove(entry)
         if not self._paths[entry.path]:
             del self._paths[entry.path]
-        if entry.source is not None:
-            key = os.path.normcase(str(entry.resolved))
+        if entry.tracking_key is not None:
+            key = entry.tracking_key
             self._candidates[key].remove(entry)
             if not self._candidates[key]:
                 del self._candidates[key]
@@ -335,9 +338,9 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 check.update(volume.references[number])
             for number, position in changes.writes.items():
                 for entry in volume.references[number]:
-                    if entry.source is None:
+                    key = entry.tracking_key
+                    if key is None:
                         continue
-                    key = os.path.normcase(str(entry.resolved))
                     if position >= acknowledged.get(key, 0):
                         self._writes.add(key)
             for number in changes.directories:
@@ -470,13 +473,14 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         with configured_language_servers_context(servers):
             try:
                 for path in sorted(map(Path, paths), key=lambda item: len(item.parts)):
-                    acknowledged.add(os.path.normcase(str(path.resolve())))
+                    acknowledged.add(self._notifier.tracking_key(path, path.resolve()))
                     for entry in list(self._paths.get(path, ())):
                         if entry.active:
                             # An edit may name Main.py as main.py on a case-insensitive volume.
                             if str(path) != str(entry.path) and self._notifier._exact_case_lexists(entry.path, _dir_cache=case_cache):
                                 path = entry.path
-                            acknowledged.add(os.path.normcase(str(entry.resolved)))
+                            if entry.tracking_key is not None:
+                                acknowledged.add(entry.tracking_key)
                             self._remove(entry)
                     for ancestor in path.parents:
                         if ancestor in self._paths:

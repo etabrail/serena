@@ -3,6 +3,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -14,7 +16,133 @@ from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.ls_manager import LanguageServerManager, LanguageServerManagerInitialisationError
 from serena.project import Project
 from solidlsp.ls_config import LanguageServerId
+from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 from test.conftest import project_context
+
+
+@contextmanager
+def _matlab_workspace(
+    root: Path, library: Path, strategy: str, *, trusted: bool = False
+) -> Iterator[tuple[Project, LanguageServerManager, MagicMock, MagicMock]]:
+    project = Project(
+        project_root=str(root),
+        project_config=ProjectConfig(
+            project_name="pcode",
+            language_servers=[LanguageServerId.MATLAB, LanguageServerId.PYTHON],
+            ls_file_system_sync_strategy=strategy,
+            ignored_paths=["ignored.p"],
+        ),
+        serena_config=SerenaConfig(trusted_project_path_patterns=["**"] if trusted else []),
+    )
+    matlab, python = MagicMock(), MagicMock()
+    for server, language in ((matlab, LanguageServerId.MATLAB), (python, LanguageServerId.PYTHON)):
+        server.ls_id = language
+        server.is_running.return_value = True
+        server.get_source_fn_matcher.return_value = language.get_source_fn_matcher().copy()
+        server.is_ignored_dirname.return_value = False
+        server.is_ignored_path.return_value = False
+        server.is_path_reserved.return_value = False
+        server._abs_workspace_folders_additional = [str(library)]
+
+    manager = LanguageServerManager({matlab.ls_id: matlab, python.ls_id: python}, None, project)
+    project.language_server_manager = manager
+    try:
+        yield project, manager, matlab, python
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("strategy", ["auto", "full"])
+@pytest.mark.parametrize("additional", [False, True])
+def test_matlab_pcode_notifies_only_the_resolver(tmp_path: Path, strategy: str, additional: bool) -> None:
+    root, library = tmp_path / "source", tmp_path / "library"
+    root.mkdir()
+    library.mkdir()
+    target = (library if additional else root) / "gain.p"
+    target.write_bytes(b"\x00\xff")
+
+    # detect a pre-existing shadow, a new winner and a change to that winner
+    with _matlab_workspace(root, library, strategy) as (project, manager, matlab, python):
+        (root / "ignored.p").write_bytes(b"ignored")
+        assert manager.sync_file_system_changes() == 0
+        target.unlink()
+        assert manager.sync_file_system_changes() == 1
+        target = target.with_suffix(".P")
+        target.write_bytes(b"\x00\xff")
+        assert manager.sync_file_system_changes() == 1
+        target.write_bytes(b"\x00\xff\xfe")
+        assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 0
+        assert project.gather_source_files() == []
+        assert not project.language_backend.is_source_file(str(target), project)
+        assert not matlab.get_source_fn_matcher().is_relevant_filename(target.name)
+        watched = matlab.server.notify.did_change_watched_files
+        assert [call.args[0]["changes"] for call in watched.call_args_list] == [
+            [{"uri": target.with_suffix(".p").as_uri(), "type": FileChangeType.Deleted}],
+            [{"uri": target.as_uri(), "type": FileChangeType.Created}],
+            [{"uri": target.as_uri(), "type": FileChangeType.Changed}],
+        ]
+        python.server.notify.did_change_watched_files.assert_not_called()
+        matlab.open_file.assert_not_called()
+        matlab.notify_files_created.assert_not_called()
+        matlab.resync_open_buffer_for_path.assert_not_called()
+
+
+@pytest.mark.parametrize("strategy", ["auto", "full"])
+@pytest.mark.parametrize("trusted", [True, False])
+def test_matlab_pcode_aliases_change_resolution_independently(tmp_path: Path, strategy: str, trusted: bool) -> None:
+    root, library = tmp_path / "source", tmp_path / "library"
+    library.mkdir()
+    (root / "lib").mkdir(parents=True)
+    first, second = root / "lib/gain.p", root / "lib/other.p"
+    first.write_bytes(b"\x00\xff")
+    second.write_bytes(b"\x00\xfe")
+    aliases = [root / "gain.p", library / "gain.p"]
+
+    with _matlab_workspace(root, library, strategy, trusted=trusted) as (project, manager, matlab, python):
+        for alias in aliases:
+            try:
+                alias.symlink_to(first)
+            except OSError:
+                pytest.skip("file symlinks are unavailable")
+            assert manager.sync_file_system_changes() == int(trusted)
+        for alias in aliases:
+            alias.unlink()
+            alias.symlink_to(second)
+            assert manager.sync_file_system_changes() == int(trusted)
+            alias.unlink()
+            assert manager.sync_file_system_changes() == int(trusted)
+        assert manager.sync_file_system_changes() == 0
+        changes = [event for call in matlab.server.notify.did_change_watched_files.call_args_list for event in call.args[0]["changes"]]
+        expected = [{"uri": path.as_uri(), "type": FileChangeType.Created} for path in aliases]
+        for alias in aliases:
+            expected.extend({"uri": alias.as_uri(), "type": kind} for kind in (FileChangeType.Changed, FileChangeType.Deleted))
+        assert changes == (expected if trusted else [])
+        assert project.gather_source_files() == []
+        python.server.notify.did_change_watched_files.assert_not_called()
+        matlab.open_file.assert_not_called()
+        matlab.notify_files_created.assert_not_called()
+        matlab.resync_open_buffer_for_path.assert_not_called()
+
+
+def test_matlab_pcode_link_removal_after_language_change(tmp_path: Path) -> None:
+    root, library = tmp_path / "source", tmp_path / "library"
+    root.mkdir()
+    library.mkdir()
+    target = library / "gain.p"
+    target.write_bytes(b"\x00\xff")
+    alias = root / "gain.p"
+    try:
+        alias.symlink_to(target)
+    except OSError:
+        pytest.skip("file symlinks are unavailable")
+
+    with _matlab_workspace(root, library, "auto", trusted=True) as (_, manager, _, python):
+        manager.remove_language_server(LanguageServerId.MATLAB)
+        alias.unlink()
+        manager.update_file_change_baseline([alias])
+        assert manager.sync_file_system_changes() == 0
+        python.server.notify.did_change_watched_files.assert_not_called()
 
 
 def _pid_alive(pid: int) -> bool:

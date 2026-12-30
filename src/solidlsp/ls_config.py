@@ -29,10 +29,17 @@ class FilenameMatcher:
     _SHEBANG_READ_BYTES = 256
     """bytes of an extensionless file read to look for a shebang line — `#!` plus an interpreter path fits comfortably"""
 
-    def __init__(self, *file_extensions: str, case_sensitive: bool = True, shebang_interpreters: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        *file_extensions: str,
+        case_sensitive: bool = True,
+        shebang_interpreters: Sequence[str] = (),
+        watch_only_extensions: tuple[str, ...] = (),
+    ) -> None:
         """
         :param file_extensions: file extensions, e.g., `.py, .yml`
         :param case_sensitive: whether the file extensions are case-sensitive.
+        :param watch_only_extensions: additional suffixes that affect resolution without providing source text
         :param shebang_interpreters: interpreter names (e.g. `python`, `bash`) that route an EXTENSIONLESS script to this
             language by its shebang line (`#!/usr/bin/env python3`, `#!/bin/bash`). A name is matched against the shebang's
             interpreter with a trailing version stripped (`python3.12` -> `python`), after resolving `env` (and its `-S`
@@ -41,6 +48,7 @@ class FilenameMatcher:
         """
         self._file_extensions = list(set(file_extensions)) if case_sensitive else list(set(ext.lower() for ext in file_extensions))
         self._case_sensitive = case_sensitive
+        self.watch_only_extensions = watch_only_extensions
         self._shebang_interpreters = tuple(shebang_interpreters)
         self._shebang_verdicts: dict[str, tuple[FileVersion, bool]] = {}
         """Cache the interpreter match for each file version during traversal."""
@@ -68,6 +76,7 @@ class FilenameMatcher:
             *self._file_extensions,
             case_sensitive=self._case_sensitive,
             shebang_interpreters=self._shebang_interpreters,
+            watch_only_extensions=self.watch_only_extensions,
         )
         cloned._initial_file_extensions = list(self._initial_file_extensions)
         return cloned
@@ -109,6 +118,14 @@ class FilenameMatcher:
             if fn.endswith(ext):
                 return True
         return False
+
+    def is_watch_only_file(self, path: str) -> bool:
+        """Whether the server needs a change event without opening the file as source."""
+        return path.endswith(self.watch_only_extensions)
+
+    def is_watched_file(self, path: str) -> bool:
+        """Whether changes to this source or resolution dependency need a workspace notification."""
+        return self.is_watch_only_file(path) or self.is_relevant_file(path)
 
     def is_relevant_file(self, path: str) -> bool:
         """
@@ -436,7 +453,11 @@ class LanguageServerId(Enum):
     Automatically downloads pasls binary. Requires FPC for full functionality.
     Set PP and FPCDIR environment variables for source navigation.
     """
-    MATLAB = _Definition("matlab", "matlab_language_server:MatlabLanguageServer", FilenameMatcher(".m", ".M", ".mlx", ".mlapp"))
+    MATLAB = _Definition(
+        "matlab",
+        "matlab_language_server:MatlabLanguageServer",
+        FilenameMatcher(".m", ".M", ".mlx", ".mlapp", watch_only_extensions=(".p", ".P")),
+    )
     """MATLAB language server using the maintained MATLAB Language Server protocol.
     Requires MATLAB R2026a or later, Node.js, and ls_specific_settings.matlab.server_script.
     Set MATLAB_PATH environment variable or configure matlab_path in ls_specific_settings.

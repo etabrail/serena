@@ -674,6 +674,7 @@ class LanguageServerFileChangeNotifier:
         self._closed = False
         self.delivery = FileChangeDelivery()
         self._previous_servers: tuple[SolidLanguageServer, ...] = ()
+        self._watch_only_extensions: tuple[str, ...] = ()
         strategy = project.ls_file_system_sync_strategy
         self._event_detector: LanguageServerFileChangeEventDetector
         if strategy == LanguageServerFileSystemSyncStrategy.AUTO and sys.platform == "win32":
@@ -711,6 +712,18 @@ class LanguageServerFileChangeNotifier:
     @classmethod
     def _path_has_staging_component(cls, path_parts: Sequence[str]) -> bool:
         return any(cls._is_staging_name(part) for part in path_parts)
+
+    def _snapshot_servers(self) -> list[SolidLanguageServer]:
+        """Capture the servers and their resolution dependencies under the poll lock."""
+        servers = list(self._language_server_manager.iter_configured_language_servers())
+        self._watch_only_extensions = tuple(
+            suffix for ls in servers if hasattr(ls, "get_source_fn_matcher") for suffix in ls.get_source_fn_matcher().watch_only_extensions
+        )
+        return servers
+
+    def tracking_key(self, lexical: Path, resolved: Path) -> str:
+        """Track each name that can affect resolution independently. Deduplicate source buffers by target."""
+        return os.path.normcase(str(lexical if lexical.name.endswith(self._watch_only_extensions) else resolved))
 
     @staticmethod
     def _build_external_roots_to_servers(
@@ -768,12 +781,12 @@ class LanguageServerFileChangeNotifier:
                                     continue
                                 stack.append((Path(entry.path), branch))
                             elif entry.is_file(follow_symlinks=follow_symlinks):
-                                if not any(ls.get_source_fn_matcher().is_relevant_file(entry.path) for ls in root_servers):
+                                if not any(ls.get_source_fn_matcher().is_watched_file(entry.path) for ls in root_servers):
                                     continue
                                 stat = os.stat(entry.path, follow_symlinks=follow_symlinks)
                                 lexical_path = Path(os.path.abspath(entry.path))
                                 resolved_path = lexical_path.resolve()
-                                norm_key = os.path.normcase(str(resolved_path))
+                                norm_key = self.tracking_key(lexical_path, resolved_path)
                                 rel_path = PathUtils.get_relative_path(str(lexical_path), self._project.project_root)
                                 open_path = rel_path if rel_path is not None else str(lexical_path)
                                 candidate = _TrackedSourceFile(
@@ -890,7 +903,7 @@ class LanguageServerFileChangeNotifier:
         to avoid recursively acquiring the non-reentrant lock.
         """
         with nullcontext() if _poll_lock_held else self._poll_lock:
-            servers = list(self._language_server_manager.iter_configured_language_servers())
+            servers = self._snapshot_servers()
             # The transaction owns its reservations.
             expected = self._build_tracked_external_events(observations, ())
             self._event_detector.update_paths(abs_paths, servers, expected)
@@ -1047,8 +1060,8 @@ class LanguageServerFileChangeNotifier:
             if not resolved.is_file():
                 return None
 
-            norm_key = os.path.normcase(str(resolved))
             lexical_abs = Path(os.path.abspath(str(lexical_path)))
+            norm_key = self.tracking_key(lexical_abs, resolved)
 
             # Check project membership using lexical path first (retaining lexical symlink ancestry)
             rel_path: str | None = None
@@ -1072,7 +1085,12 @@ class LanguageServerFileChangeNotifier:
                 if rel_path is None:
                     return None
                 is_relevant = (
-                    any(not ls.is_ignored_path(rel_path, ignore_unsupported_files=True) for ls in language_servers)
+                    any(
+                        not ls.is_ignored_path(
+                            rel_path, ignore_unsupported_files=not ls.get_source_fn_matcher().is_watch_only_file(rel_path)
+                        )
+                        for ls in language_servers
+                    )
                     if language_servers
                     else not self._project.is_ignored_path(rel_path)
                 )
@@ -1103,7 +1121,7 @@ class LanguageServerFileChangeNotifier:
                     continue
                 ancestor_dirs = rel_parts[:-1]
                 if not self._has_ignored_external_ancestor(ancestor_dirs, root_servers) and any(
-                    ls.get_source_fn_matcher().is_relevant_file(str(lexical_abs)) for ls in root_servers
+                    ls.get_source_fn_matcher().is_watched_file(str(lexical_abs)) for ls in root_servers
                 ):
                     matched_root = ext_root
                     break
@@ -1169,7 +1187,7 @@ class LanguageServerFileChangeNotifier:
             except OSError:
                 resolved = lexical_obj
             normalized_inputs.append((lexical_obj, resolved))
-            norm_key = os.path.normcase(str(resolved))
+            norm_key = self.tracking_key(lexical_obj, resolved)
             lex_norm_key = os.path.normcase(str(lexical_obj))
             all_exact_keys.add(norm_key)
             all_exact_keys.add(lex_norm_key)
@@ -1267,7 +1285,7 @@ class LanguageServerFileChangeNotifier:
 
     def detect_locked(self) -> int:
         """Record changes under the poll lock. Deliver only after the servers have started."""
-        configured_servers = list(self._language_server_manager.iter_configured_language_servers())
+        configured_servers = self._snapshot_servers()
         if self._languages_changed(configured_servers):
             self._event_detector.reset_baseline()
         events = self._event_detector.detect_events(configured_servers)
@@ -1313,7 +1331,7 @@ class LanguageServerFileChangeNotifier:
                     kind == FileChangeType.Created
                     and any(
                         (item.is_project_file or self._ls_owns_external_file(server, item.lexical_path, item.resolved_path))
-                        and server.get_source_fn_matcher().is_relevant_file(str(item.lexical_path))
+                        and server.get_source_fn_matcher().is_watched_file(str(item.lexical_path))
                         for server in self._previous_servers
                     )
                 )
@@ -1329,7 +1347,7 @@ class LanguageServerFileChangeNotifier:
         with self._poll_lock:
             if self._closed or not events:
                 return
-            configured_servers = list(self._language_server_manager.iter_configured_language_servers())
+            configured_servers = self._snapshot_servers()
             tracked_events = self._build_tracked_external_events(events, configured_servers)
             if tracked_events:
                 self._queue_tracked_events(tracked_events)
@@ -1379,13 +1397,24 @@ class LanguageServerFileChangeNotifier:
     def _queue_tracked_events(self, events: Sequence[tuple[_TrackedSourceFile, FileChangeType]]) -> None:
         # send original path URIs, including the old spelling of renamed links
         order = (FileChangeType.Deleted, FileChangeType.Created, FileChangeType.Changed)
-        changes: list[FileEvent] = [
-            {"uri": item.lexical_path.as_uri(), "type": kind} for kind in order for item, change in events if change == kind
+        changes: list[tuple[_TrackedSourceFile, FileEvent]] = [
+            (item, {"uri": item.lexical_path.as_uri(), "type": kind}) for kind in order for item, change in events if change == kind
         ]
         batches: dict[SolidLanguageServer, FileChangeBatch] = {}
         for server in self._running_recipients():
-            batch = FileChangeBatch(changes, [])
-            for item, kind in events:
+            batch = FileChangeBatch([], [])
+            for item, event in changes:
+                kind = event["type"]
+                if item.lexical_name.endswith(self._watch_only_extensions):
+                    matcher = server.get_source_fn_matcher()
+                    if not matcher.is_watched_file(str(item.lexical_path)):
+                        continue
+                    if not item.is_project_file and not self._ls_owns_external_file(server, item.lexical_path, item.resolved_path):
+                        continue
+                    if matcher.is_watch_only_file(item.lexical_name):
+                        batch.changes.append(event)
+                        continue
+                batch.changes.append(event)
                 if kind != FileChangeType.Created:
                     batch.invalidate.append(item.lexical_path)
                     if item.lexical_path != item.resolved_path:
@@ -1405,13 +1434,16 @@ class LanguageServerFileChangeNotifier:
                     server, item.lexical_path, item.resolved_path
                 ) and server.get_source_fn_matcher().is_relevant_file(str(item.lexical_path)):
                     batch.created.append(item)
-            batches[server] = batch
+            if batch.changes:
+                batches[server] = batch
         for server, batch in batches.items():
             self.delivery.enqueue(server, batch)
 
 
 class LanguageServerFileChangeEventDetector(ABC):
     """Detects source-file changes made outside Serena."""
+
+    _notifier: LanguageServerFileChangeNotifier
 
     def close(self) -> None:
         """Release resources owned by this detector."""
@@ -1424,16 +1456,15 @@ class LanguageServerFileChangeEventDetector(ABC):
     ) -> None:
         """Register paths included in the current workspace edit."""
 
-    @staticmethod
     def _retain_reported_versions(
-        baseline: dict[str, _TrackedSourceFile], observations: Sequence[tuple[_TrackedSourceFile, FileChangeType]]
+        self, baseline: dict[str, _TrackedSourceFile], observations: Sequence[tuple[_TrackedSourceFile, FileChangeType]]
     ) -> set[str]:
         """Keep a racing edit visible to the next poll, including a delete followed by recreation."""
         pending: set[str] = set()
         # A case-only rename can have two events for the same Windows path.
         final = {item.lexical_path: (item, kind) for item, kind in observations}
         for item, kind in final.values():
-            key = os.path.normcase(str(item.resolved_path))
+            key = self._notifier.tracking_key(item.lexical_path, item.resolved_path)
             current = baseline.get(key)
             if kind == FileChangeType.Deleted:
                 if current is not None and current.lexical_path == item.lexical_path:
@@ -1503,7 +1534,7 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
                 lexical_path = Path(os.path.abspath(os.path.join(self._project.project_root, source_file.rel_path)))
                 stat = os.stat(lexical_path) if sys.platform == "win32" else source_file.dir_entry.stat()
                 resolved_path = lexical_path.resolve()
-                norm_key = os.path.normcase(str(resolved_path))
+                norm_key = self._notifier.tracking_key(lexical_path, resolved_path)
                 candidate = _TrackedSourceFile(
                     resolved_path=resolved_path,
                     lexical_path=lexical_path,

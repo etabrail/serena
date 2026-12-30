@@ -28,7 +28,7 @@ _ACTIVE_CONFIGURED_SERVERS: ContextVar[tuple["SolidLanguageServer", ...] | None]
 
 @contextmanager
 def configured_language_servers_context(servers: Sequence["SolidLanguageServer"]) -> Iterator[None]:
-    """Expose configured language servers to ``is_source_file`` during manager initialization."""
+    """Include resolution dependencies only during workspace change detection."""
     token = _ACTIVE_CONFIGURED_SERVERS.set(tuple(servers))
     try:
         yield
@@ -83,18 +83,19 @@ class LSPLanguageBackend(LanguageBackend):
         # `abs_path` is a path to an existing file, so the path-aware question is the one to ask:
         # it decides an extensionless script by its shebang line, which the name alone cannot.
         ls_manager = project.language_server_manager
-        configured_servers: Sequence[SolidLanguageServer] | None = None
-        if ls_manager is not None:
+        watching = _ACTIVE_CONFIGURED_SERVERS.get()
+        configured_servers: Sequence[SolidLanguageServer] | None = watching
+        if configured_servers is None and ls_manager is not None:
             configured_servers = list(ls_manager.iter_configured_language_servers())
-        else:
-            configured_servers = _ACTIVE_CONFIGURED_SERVERS.get()
         if configured_servers is not None:
             covered_ids: set[object] = set()
             for ls in configured_servers:
                 matcher_getter = getattr(ls, "get_source_fn_matcher", None)
                 if callable(matcher_getter):
                     covered_ids.add(ls.ls_id)
-                    if matcher_getter().is_relevant_file(abs_path):
+                    matcher = matcher_getter()
+                    matches = matcher.is_watched_file if watching is not None else matcher.is_relevant_file
+                    if matches(abs_path):
                         return True
             return any(
                 language.get_source_fn_matcher().is_relevant_file(abs_path)
