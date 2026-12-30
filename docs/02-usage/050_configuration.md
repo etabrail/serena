@@ -80,9 +80,10 @@ Set `ls_file_system_sync_strategy` in `serena_config.yml` or override it in `pro
   stale until you refresh or restart the server.
 
 Both scan modes compare file size, modification time and file identity. A rewrite that preserves all
-three can escape a scan. On NTFS, `auto` also uses reported data writes when available. If Serena cannot
-read a directory during incremental recovery, it reports the error and keeps the last complete baseline.
-The next operation retries the scan.
+three can escape a scan. On NTFS, `auto` also uses reported data writes when available. If access to a
+subfolder or additional root is denied, incremental synchronization logs a warning and keeps its last
+known entries. Serena continues to check accessible files and retries the blocked path on the next
+operation. If the project root itself is inaccessible, Serena reports the error and retries the scan.
 
 (agent-interfaces)=
 #### Agent Interfaces

@@ -27,20 +27,23 @@ def _buffer(tmp_path, notify: MagicMock) -> LSPFileBuffer:
     )
 
 
-def _bump_mtime(path) -> None:
-    stat = path.stat()
-    os.utime(path, (stat.st_atime + 10, stat.st_mtime + 10))
-
-
-@pytest.mark.xfail(reason="Flaky", strict=False)
-def test_reopen_after_disk_change_bumps_version(tmp_path) -> None:
+@pytest.mark.parametrize("replacement", [False, True])
+def test_reopen_after_disk_change_bumps_version(tmp_path, replacement: bool) -> None:
     notify = MagicMock()
     buffer = _buffer(tmp_path, notify)
     opened = notify.did_open_text_document.call_args.args[0]["textDocument"]
     assert opened["version"] == 0
 
-    buffer.abs_path.write_text("x = 2\n", encoding="utf-8")
-    _bump_mtime(buffer.abs_path)
+    # give successive writes distinct timestamps even on a coarse filesystem clock
+    initial = buffer.abs_path.stat()
+    if replacement:
+        other = tmp_path / "replacement.py"
+        other.write_text("x = 2\n", encoding="utf-8")
+        os.utime(other, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        other.replace(buffer.abs_path)
+    else:
+        buffer.abs_path.write_text("x = 2\n", encoding="utf-8")
+        os.utime(buffer.abs_path, (initial.st_atime, initial.st_mtime + 10))
     buffer.ensure_open_in_ls()
 
     notify.did_change_text_document.assert_called_once()
@@ -50,7 +53,7 @@ def test_reopen_after_disk_change_bumps_version(tmp_path) -> None:
     assert buffer.version == 1
 
     buffer.abs_path.write_text("x = 3\n", encoding="utf-8")
-    _bump_mtime(buffer.abs_path)
+    os.utime(buffer.abs_path, (initial.st_atime, initial.st_mtime + 20))
     buffer.ensure_open_in_ls()
     assert notify.did_change_text_document.call_args.args[0]["textDocument"]["version"] == 2
 

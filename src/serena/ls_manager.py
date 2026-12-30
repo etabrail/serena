@@ -741,6 +741,7 @@ class LanguageServerFileChangeNotifier:
         root_servers: Sequence[SolidLanguageServer],
         follow_symlinks: bool,
         target: dict[str, _TrackedSourceFile],
+        aliases: dict[Path, _TrackedSourceFile] | None = None,
     ) -> None:
         """Shared directory walker for external additional workspace roots (used by BOTH polling and baseline updates)."""
         stack: list[tuple[Path, frozenset[str]]] = [(start_dir, frozenset())]
@@ -785,6 +786,8 @@ class LanguageServerFileChangeNotifier:
                                     stat_sig=(stat.st_mtime_ns, stat.st_size),
                                     identity=(stat.st_dev, stat.st_ino),
                                 )
+                                if aliases is not None and lexical_path != resolved_path:
+                                    aliases[lexical_path] = candidate
                                 if self._should_prefer_tracked_candidate(target.get(norm_key), candidate):
                                     target[norm_key] = candidate
                         except OSError:
@@ -797,13 +800,14 @@ class LanguageServerFileChangeNotifier:
         project_root_resolved: Path,
         language_servers: Sequence[SolidLanguageServer],
         current: dict[str, _TrackedSourceFile],
+        aliases: dict[Path, _TrackedSourceFile],
     ) -> None:
         """Scan external (out-of-project-root) additional workspace folders configured on active language servers."""
         is_trusted_fn = getattr(self._project, "is_trusted", None)
         follow_symlinks = bool(is_trusted_fn()) if callable(is_trusted_fn) else True
         external_roots_to_servers = self._build_external_roots_to_servers(project_root_resolved, language_servers)
         for ext_root, root_servers in external_roots_to_servers.values():
-            self._walk_external_dir_into(ext_root, ext_root, root_servers, follow_symlinks, current)
+            self._walk_external_dir_into(ext_root, ext_root, root_servers, follow_symlinks, current, aliases)
 
     def _ls_owns_external_file(
         self,
@@ -1276,8 +1280,26 @@ class LanguageServerFileChangeNotifier:
     def _languages_changed(self, servers: Sequence[SolidLanguageServer]) -> bool:
         return self._previous_servers != tuple(servers)
 
-    def record_changes(self, events: list[tuple[_TrackedSourceFile, FileChangeType]], servers: Sequence[SolidLanguageServer]) -> None:
+    def record_changes(
+        self,
+        events: list[tuple[_TrackedSourceFile, FileChangeType]],
+        servers: Sequence[SolidLanguageServer],
+        aliases: dict[Path, _TrackedSourceFile],
+    ) -> None:
         """Queue all recipients before the detector accepts its new disk observations."""
+        # a link can switch between two unchanged files whose direct paths win deduplication
+        if aliases:
+            covered = {item.lexical_path for item, kind in events if kind != FileChangeType.Deleted}
+            for recipient in self._running_recipients():
+                if not isinstance(recipient, SolidLanguageServer):
+                    continue
+                for path, identity in recipient.clean_document_identities().items():
+                    alias = aliases.get(path)
+                    if alias is None or alias.identity == identity or path in covered:
+                        continue
+                    if not any(self.is_reserved(s, alias) for s in servers):
+                        events.append((alias, FileChangeType.Changed))
+                        covered.add(path)
         if not events:
             return
         if self._languages_changed(servers):
@@ -1370,6 +1392,8 @@ class LanguageServerFileChangeNotifier:
                         batch.invalidate.append(item.resolved_path)
                 if kind == FileChangeType.Deleted:
                     batch.deleted.append(item.resolved_path)
+                    if item.lexical_path != item.resolved_path:
+                        batch.deleted.append(item.lexical_path)
                 elif kind == FileChangeType.Changed:
                     batch.changed.append(item.resolved_path)
                     if item.reload:
@@ -1469,6 +1493,7 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
         from serena.lsp.lsp_backend import configured_language_servers_context
 
         current: dict[str, _TrackedSourceFile] = {}
+        aliases: dict[Path, _TrackedSourceFile] = {}
         with configured_language_servers_context(configured_servers):
             source_files = list(self._project.gather_source_files())
         for source_file in source_files:
@@ -1489,12 +1514,14 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
                     stat_sig=(stat.st_mtime_ns, stat.st_size),
                     identity=(stat.st_dev, stat.st_ino),
                 )
+                if lexical_path != resolved_path:
+                    aliases[lexical_path] = candidate
                 if self._notifier._should_prefer_tracked_candidate(current.get(norm_key), candidate):
                     current[norm_key] = candidate
             except OSError:
                 continue
 
-        self._notifier._collect_external_additional_folder_stats(project_root_resolved, configured_servers, current)
+        self._notifier._collect_external_additional_folder_stats(project_root_resolved, configured_servers, current, aliases)
 
         previous = self._freshness_last_seen_stats
         if previous is None:
@@ -1514,7 +1541,7 @@ class LanguageServerFileChangeEventDetectorFullTraversal(LanguageServerFileChang
                 continue
             events.extend(self._notifier.compare_entries(old, new))
 
-        self._notifier.record_changes(events, configured_servers)
+        self._notifier.record_changes(events, configured_servers, aliases)
         self._freshness_last_seen_stats = next_baseline
         return events
 

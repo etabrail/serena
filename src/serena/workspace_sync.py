@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Incremental source discovery for local Windows workspaces."""
 
+import logging
 import os
 import stat
 from collections import defaultdict
@@ -23,6 +24,8 @@ from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 
 if TYPE_CHECKING:
     from serena.project import Project
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -90,6 +93,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._check: set[_Entry] = set()
         self._match_shebang = False
         self._missing: set[tuple[_Entry | None, Path]] = set()
+        self._blocked: set[Path] = set()
         self._initialized = False
         self._reset = False
         self._trusted = project.is_trusted()
@@ -114,6 +118,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._paths.clear()
         self._check.clear()
         self._missing.clear()
+        self._blocked.clear()
         self._candidates.clear()
 
     def reset_baseline(self) -> None:
@@ -146,14 +151,18 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         eligible = directory_hint is not None and self._eligible(root, path, directory_hint)
         if directory_hint is not None and not eligible and (directory_hint or not self._watch_script(root, path)):
             return
-        link = directory_hint is None and is_symlink_or_junction(path)
-        if parent is not None and link and not self._trusted:
-            return
+        link = False
         try:
+            link = directory_hint is None and is_symlink_or_junction(path)
+            if parent is not None and link and not self._trusted:
+                return
             resolved = path.resolve(strict=True) if parent is None or link else parent.resolved / path.name
             info = resolved.stat()
         except PermissionError:
-            raise
+            if parent is None and not root.owners:
+                raise
+            self._defer(parent, path)
+            return
         except (OSError, RuntimeError):
             if parent is None or link or os.path.lexists(path):
                 self._missing.add((parent, path))
@@ -191,7 +200,16 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self.work.entries += 1
         if directory:
             self.work.directories += 1
-            self._walk(entry)
+            try:
+                self._walk(entry)
+            except PermissionError:
+                if parent is None and not root.owners:
+                    raise
+                self._remove(entry)
+                self._defer(parent, path)
+            except (FileNotFoundError, NotADirectoryError):
+                self._remove(entry)
+                self._missing.add((parent, path))
             return
 
         # a stream already open at discovery may coalesce further writes until its last close.
@@ -217,6 +235,11 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         )
         self._candidates[key].add(entry)
         self._dirty.add(key)
+
+    def _defer(self, parent: _Entry | None, path: Path) -> None:
+        """Retry an inaccessible path without reporting its previous contents as deleted."""
+        self._blocked.add(path)
+        self._missing.add((parent, path))
 
     def _walk(self, entry: _Entry) -> None:
         self.work.listings += 1
@@ -374,13 +397,20 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self, servers: Sequence[SolidLanguageServer], *, acknowledge: bool = False
     ) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
         events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
+        aliases: dict[Path, _TrackedSourceFile] = {}
         updates: dict[str, _TrackedSourceFile | None] = {}
         for key in self._dirty:
             previous = self._baseline.get(key)
+            if previous is not None and self._blocked and any(previous.lexical_path.is_relative_to(path) for path in self._blocked):
+                continue
             current = None
             for candidate in self._candidates.get(key, ()):
                 source = candidate.source
-                if source is not None and self._notifier._should_prefer_tracked_candidate(current, source):
+                if source is None:
+                    continue
+                if not acknowledge and source.lexical_path != source.resolved_path:
+                    aliases[source.lexical_path] = source
+                if self._notifier._should_prefer_tracked_candidate(current, source):
                     current = source
             if not acknowledge:
                 if any(self._notifier.is_reserved(s, item) for s in servers for item in (current, previous) if item is not None):
@@ -392,7 +422,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 events.extend(diff)
             updates[key] = current
 
-        self._notifier.record_changes(events, servers)
+        self._notifier.record_changes(events, servers, aliases)
         for key, current in updates.items():
             self._writes.discard(key)
             if current is None:
@@ -407,10 +437,13 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         roots = self._configured_roots(configured_servers)
         with configured_language_servers_context(configured_servers):
             try:
+                blocked, self._blocked = self._blocked, set()
                 if not self._initialized or self._reset or roots != self._roots or self._trusted != self._project.is_trusted():
                     self._seed(roots, configured_servers)
                 else:
                     self._collect()
+                for path in self._blocked - blocked:
+                    log.warning("Cannot access %s. Workspace synchronization will retry this path.", path)
                 self._close_unused_volumes()
                 events = self._commit(configured_servers, acknowledge=not self._initialized)
                 self._initialized = True

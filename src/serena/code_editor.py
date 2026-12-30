@@ -176,6 +176,8 @@ class CodeEditor(Generic[TSymbol], ABC):
             if edited_file.get_contents() != original_contents:
                 try:
                     self._save_edited_file(edited_file)
+                except CommittedSyncFailedError:
+                    raise
                 except BaseException:
                     self._discard_edited_file_changes(edited_file, original_contents, was_dirty_on_entry=was_dirty_on_entry)
                     raise
@@ -485,6 +487,21 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         super().__init__(project=symbol_retriever.project)
         self._symbol_retriever = symbol_retriever
 
+    @staticmethod
+    @contextmanager
+    def _sync_after_save(path: Path) -> Iterator[None]:
+        """Distinguish a saved edit with incomplete synchronization from a failed write."""
+        try:
+            yield
+        except CommittedSyncFailedError:
+            raise
+        except Exception as exc:
+            raise CommittedSyncFailedError(
+                executed_operations=[f"Saved {path}"],
+                failed_uris=[path.absolute().as_uri()],
+                reason=f"{type(exc).__name__}: {exc}. Retry synchronization without repeating the edit.",
+            ) from exc
+
     def create_file(self, relative_path: str, contents: str) -> None:
         """
         Creates or overwrites a project file atomically without waking idle or unsuitable
@@ -503,29 +520,31 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         newline = self.line_ending.get_newline_str_for_write(abs_path)
         write_file_atomic(abs_path, contents.replace("\r\n", "\n"), encoding=self.encoding, newline=newline)
 
-        ls_manager = self._symbol_retriever.get_ls_manager()
-        if not ls_manager.has_suitable_ls_for_file(relative_path):
-            return
-        change_type = FileChangeType.Changed if existed else FileChangeType.Created
-        event = LanguageServerFileChangeEvent.capture(relative_path, change_type, Path(abs_path))
-        if existed and hasattr(ls_manager, "iter_running_language_servers"):
-            target_path = Path(abs_path)
-            for running_ls in ls_manager.iter_running_language_servers():
-                try:
-                    running_ls.resync_open_buffer_for_path(target_path, force=True)
-                except TypeError:
-                    running_ls.resync_open_buffer_for_path(target_path)
-                except Exception:
-                    log.debug("Failed to force-resync open buffer after create_file for %s", relative_path, exc_info=True)
-        ls_manager.send_project_file_events([event])
+        with self._sync_after_save(Path(abs_path)):
+            ls_manager = self._symbol_retriever.get_ls_manager()
+            if not ls_manager.has_suitable_ls_for_file(relative_path):
+                return
+            change_type = FileChangeType.Changed if existed else FileChangeType.Created
+            event = LanguageServerFileChangeEvent.capture(relative_path, change_type, Path(abs_path))
+            if existed and hasattr(ls_manager, "iter_running_language_servers"):
+                target_path = Path(abs_path)
+                for running_ls in ls_manager.iter_running_language_servers():
+                    try:
+                        running_ls.resync_open_buffer_for_path(target_path, force=True)
+                    except TypeError:
+                        running_ls.resync_open_buffer_for_path(target_path)
+                    except Exception:
+                        log.debug("Failed to force-resync open buffer after create_file for %s", relative_path, exc_info=True)
+            ls_manager.send_project_file_events([event])
 
     def _on_file_created(self, relative_path: str) -> None:
         # notify language servers of the new file so they can index it
-        ls_manager = self._symbol_retriever.get_ls_manager()
-        if not ls_manager.has_suitable_ls_for_file(relative_path):
-            return
-        events = [LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Created, Path(self.project_root) / relative_path)]
-        ls_manager.send_project_file_events(events)
+        with self._sync_after_save(Path(self.project_root) / relative_path):
+            ls_manager = self._symbol_retriever.get_ls_manager()
+            if not ls_manager.has_suitable_ls_for_file(relative_path):
+                return
+            events = [LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Created, Path(self.project_root) / relative_path)]
+            ls_manager.send_project_file_events(events)
 
     def _get_language_server(self, relative_path: str) -> SolidLanguageServer:
         return self._symbol_retriever.get_language_server(relative_path)
@@ -578,50 +597,52 @@ class LanguageServerCodeEditor(CodeEditor[LanguageServerSymbol]):
         super()._save_edited_file(edited_file)
 
         abs_path = Path(os.path.join(self.project_root, edited_file.relative_path))
-        event = LanguageServerFileChangeEvent.capture(edited_file.relative_path, FileChangeType.Changed, abs_path)
-        lang_server.mark_file_buffer_saved(edited_file.relative_path)
-        lang_server.invalidate_caches_for_paths([abs_path])
-        ls_manager = getattr(self.project, "language_server_manager", None)
-        if ls_manager is not None:
-            if hasattr(ls_manager, "iter_running_language_servers"):
-                for other_ls in ls_manager.iter_running_language_servers():
-                    if other_ls is lang_server:
-                        continue
-                    try:
-                        other_ls.resync_open_buffer_for_path(abs_path, force=True)
-                    except TypeError:
-                        other_ls.resync_open_buffer_for_path(abs_path)
-                    except Exception:
-                        log.debug("Failed to resync sibling open buffer for %s", abs_path, exc_info=True)
-            if hasattr(ls_manager, "send_project_file_events"):
-                ls_manager.send_project_file_events([event])
+        with self._sync_after_save(abs_path):
+            event = LanguageServerFileChangeEvent.capture(edited_file.relative_path, FileChangeType.Changed, abs_path)
+            lang_server.mark_file_buffer_saved(edited_file.relative_path)
+            lang_server.invalidate_caches_for_paths([abs_path])
+            ls_manager = getattr(self.project, "language_server_manager", None)
+            if ls_manager is not None:
+                if hasattr(ls_manager, "iter_running_language_servers"):
+                    for other_ls in ls_manager.iter_running_language_servers():
+                        if other_ls is lang_server:
+                            continue
+                        try:
+                            other_ls.resync_open_buffer_for_path(abs_path, force=True)
+                        except TypeError:
+                            other_ls.resync_open_buffer_for_path(abs_path)
+                        except Exception:
+                            log.debug("Failed to resync sibling open buffer for %s", abs_path, exc_info=True)
+                if hasattr(ls_manager, "send_project_file_events"):
+                    ls_manager.send_project_file_events([event])
 
     def restore_raw_bytes(self, relative_path: str, raw_bytes: bytes) -> None:
         super().restore_raw_bytes(relative_path, raw_bytes)
         abs_path = Path(os.path.join(self.project_root, relative_path))
-        event = LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Changed, abs_path)
-        lang_server = self._get_language_server(relative_path)
-        try:
-            lang_server.resync_open_buffer_for_path(abs_path, force=True)
-        except TypeError:
-            lang_server.resync_open_buffer_for_path(abs_path)
-        except Exception:
-            log.debug("Failed to resync open buffer during rollback for %s", abs_path, exc_info=True)
-        lang_server.invalidate_caches_for_paths([abs_path])
-        ls_manager = getattr(self.project, "language_server_manager", None)
-        if ls_manager is not None:
-            if hasattr(ls_manager, "iter_running_language_servers"):
-                for other_ls in ls_manager.iter_running_language_servers():
-                    if other_ls is lang_server:
-                        continue
-                    try:
-                        other_ls.resync_open_buffer_for_path(abs_path, force=True)
-                    except TypeError:
-                        other_ls.resync_open_buffer_for_path(abs_path)
-                    except Exception:
-                        log.debug("Failed to resync sibling open buffer during rollback for %s", abs_path, exc_info=True)
-            if hasattr(ls_manager, "send_project_file_events"):
-                ls_manager.send_project_file_events([event])
+        with self._sync_after_save(abs_path):
+            event = LanguageServerFileChangeEvent.capture(relative_path, FileChangeType.Changed, abs_path)
+            lang_server = self._get_language_server(relative_path)
+            try:
+                lang_server.resync_open_buffer_for_path(abs_path, force=True)
+            except TypeError:
+                lang_server.resync_open_buffer_for_path(abs_path)
+            except Exception:
+                log.debug("Failed to resync open buffer during rollback for %s", abs_path, exc_info=True)
+            lang_server.invalidate_caches_for_paths([abs_path])
+            ls_manager = getattr(self.project, "language_server_manager", None)
+            if ls_manager is not None:
+                if hasattr(ls_manager, "iter_running_language_servers"):
+                    for other_ls in ls_manager.iter_running_language_servers():
+                        if other_ls is lang_server:
+                            continue
+                        try:
+                            other_ls.resync_open_buffer_for_path(abs_path, force=True)
+                        except TypeError:
+                            other_ls.resync_open_buffer_for_path(abs_path)
+                        except Exception:
+                            log.debug("Failed to resync sibling open buffer during rollback for %s", abs_path, exc_info=True)
+                if hasattr(ls_manager, "send_project_file_events"):
+                    ls_manager.send_project_file_events([event])
 
     @contextmanager
     def _open_file_context(self, relative_path: str) -> Iterator["CodeEditor.EditedFile"]:

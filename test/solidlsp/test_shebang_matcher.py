@@ -88,6 +88,23 @@ def test_the_verdict_follows_the_file_when_it_changes(tmp_path: Path) -> None:
     assert not matcher.is_relevant_file(path)
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_script_classification_survives_equal_timestamps(tmp_path: Path, replace: bool) -> None:
+    matcher = FilenameMatcher(".py", shebang_interpreters=("python",))
+    path = tmp_path / "tool"
+    path.write_bytes(b"#!/usr/bin/python")
+    os.utime(path, (1700000000, 1700000000))
+    assert matcher.is_relevant_file(str(path))
+    if replace:
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b" " * path.stat().st_size)
+        replacement.replace(path)
+    else:
+        path.write_bytes(b"plain text")
+    os.utime(path, (1700000000, 1700000000))
+    assert not matcher.is_relevant_file(str(path))
+
+
 def test_python_and_bash_languages_declare_their_interpreters(tmp_path: Path) -> None:
     assert LanguageServerId.PYTHON.get_source_fn_matcher().is_relevant_file(_script(tmp_path, "check", "#!/usr/bin/env python3"))
     assert LanguageServerId.BASH.get_source_fn_matcher().is_relevant_file(_script(tmp_path, "dev", "#!/usr/bin/env bash"))

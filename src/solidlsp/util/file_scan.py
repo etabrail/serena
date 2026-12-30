@@ -2,6 +2,19 @@
 
 import os
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class FileVersion:
+    """File identity and content metadata from a single disk observation."""
+
+    signature: tuple[int, int]
+    identity: tuple[int, int]
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> "FileVersion":
+        return cls((info.st_mtime_ns, info.st_size), (info.st_dev, info.st_ino))
 
 
 def breadth_first_file_scan(root_dir: str, is_ignored_path: Callable[[str], bool] = lambda _: False) -> Iterable[str]:

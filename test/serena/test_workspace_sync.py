@@ -6,7 +6,7 @@ import struct
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock
@@ -549,8 +549,6 @@ def test_additional_root_under_ignored_folder(tmp_path: Path, strategy: str) -> 
 
 @pytest.mark.parametrize("before_discovery", [True, False])
 def test_file_held_through_alternate_stream(tmp_path: Path, before_discovery: bool) -> None:
-    from contextlib import ExitStack
-
     source = tmp_path / "main.py"
     source.write_text("pass")
     server = _server()
@@ -567,6 +565,192 @@ def test_file_held_through_alternate_stream(tmp_path: Path, before_discovery: bo
             assert manager.sync_file_system_changes() == 0
         stream.close()
         assert manager.sync_file_system_changes() == 0
+
+
+@pytest.mark.parametrize("strategy", ["auto", "full"])
+@pytest.mark.parametrize("case", ["recreate", "additional", "internal"])
+def test_open_document_follows_replaced_file_and_link(tmp_path: Path, strategy: str, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import _winapi
+
+    from test.serena.test_transactional_workspace_edit import _make_dummy_ls
+
+    # prepare two different snapshots with equal file size and modification time
+    root = tmp_path / "project"
+    root.mkdir()
+    parent = tmp_path if case == "additional" else root
+    old, new, alias = (parent / name for name in ("old", "new", "current"))
+    old.mkdir()
+    new.mkdir()
+    first = root / "main.py" if case == "recreate" else old / "main.py"
+    replacement = (tmp_path if case == "recreate" else new) / "main.py"
+    for path, value in ((first, "x = 1"), (replacement, "x = 2")):
+        path.write_text(value)
+        os.utime(path, (1700000000, 1700000000))
+    if case != "recreate":
+        _winapi.CreateJunction(str(old), str(alias))
+    opened = first if case == "recreate" else alias / "main.py"
+    if case == "internal":
+        opened = root / "CURRENT" / "main.py"
+    relative = os.path.relpath(opened, root)
+    server, rpc = _make_dummy_ls(root, [str(alias)] if case == "additional" else [])
+    server.ls_id = LanguageServerId.PYTHON
+    monkeypatch.setattr(server, "stop", MagicMock())
+    monkeypatch.setattr(server, "is_ignored_path", lambda *a, **kw: False)
+
+    # check the document already held by the server before any direct read can refresh it
+    with _workspace(root, server, strategy=strategy) as manager, server.open_file(relative) as buffer, ExitStack() as stack:
+        assert buffer.contents == "x = 1"
+        if case == "internal":
+            direct = stack.enter_context(server.open_file("new/main.py"))
+            assert direct.contents == "x = 2"
+        if case == "recreate":
+            first.unlink()
+            assert manager.sync_file_system_changes() == 1
+            replacement.replace(first)
+        else:
+            alias.rmdir()
+            _winapi.CreateJunction(str(new), str(alias))
+        manager.sync_file_system_changes()
+        update = rpc.notify.did_change_text_document
+        update.assert_called_once()
+        assert update.call_args.args[0]["textDocument"]["uri"] == opened.as_uri()
+        assert update.call_args.args[0]["contentChanges"] == [{"text": "x = 2"}]
+        assert buffer.contents == "x = 2"
+        assert manager.sync_file_system_changes() == 0
+        update.assert_called_once()
+
+
+@pytest.mark.parametrize("strategy", ["auto", "full"])
+def test_recreation_preserves_unsaved_text(tmp_path: Path, strategy: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test.serena.test_transactional_workspace_edit import _make_dummy_ls
+
+    file = tmp_path / "main.py"
+    file.write_text("initial")
+    server, rpc = _make_dummy_ls(tmp_path)
+    server.ls_id = LanguageServerId.PYTHON
+    monkeypatch.setattr(server, "stop", MagicMock())
+    monkeypatch.setattr(server, "is_ignored_path", lambda *a, **kw: False)
+    with _workspace(tmp_path, server, strategy=strategy) as manager, server.open_file(file.name) as buffer:
+        server.set_file_buffer_contents(file.name, "unsaved")
+        file.unlink()
+        assert manager.sync_file_system_changes() == 1
+        file.write_text("replacement")
+        assert manager.sync_file_system_changes() == 1
+        assert buffer.contents == "unsaved"
+        assert rpc.notify.did_change_text_document.call_args.args[0]["contentChanges"][-1]["text"] == "unsaved"
+
+
+@pytest.mark.parametrize("when", ["startup", "new", "rescan", "deleted"])
+def test_inaccessible_subtree_does_not_block_siblings(tmp_path: Path, when: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    denied = tmp_path / "service-data"
+    child = denied / "child.py"
+    sibling = tmp_path / "main.py"
+    sibling.write_text("x = 1")
+    server = _server()
+    if when != "new":
+        denied.mkdir()
+        child.write_text("old")
+
+    # simulate an ACL denying enumeration of the subfolder alone
+    scan = os.scandir
+    blocked = when == "startup"
+
+    def scandir(path):
+        if blocked and Path(path) == denied:
+            raise PermissionError("cannot list service-data")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with _workspace(tmp_path, server) as manager:
+        blocked = True
+        if when == "new":
+            denied.mkdir()
+            child.write_text("new")
+        elif when in ("rescan", "deleted"):
+            manager.reset_file_change_baseline()
+            if when == "deleted":
+                child.unlink()
+            else:
+                child.write_text("new version")
+        sibling.write_text("x = 123")
+        assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 0
+        assert _events(server) == [(sibling.as_uri(), FileChangeType.Changed)]
+
+        # restore access without a new filesystem change
+        blocked = False
+        assert manager.sync_file_system_changes() == 1
+        expected = {"rescan": FileChangeType.Changed, "deleted": FileChangeType.Deleted}.get(when, FileChangeType.Created)
+        assert _events(server)[-1] == (child.as_uri(), expected)
+        assert manager.sync_file_system_changes() == 0
+
+
+def test_activation_and_normal_access_share_linked_workspace_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import _winapi
+
+    from solidlsp.language_servers.typescript_language_server import TypeScriptLanguageServer
+    from test.serena.test_transactional_workspace_edit import _make_dummy_ls
+
+    root, target, link = (tmp_path / name for name in ("app", "lib-1", "lib"))
+    root.mkdir()
+    target.mkdir()
+    (target / "model.ts").write_text("export const value = 1")
+    (target / "tsconfig.json").write_text("{}")
+    _winapi.CreateJunction(str(target), str(link))
+    config = LanguageServerConfig(ls_id=LanguageServerId.TYPESCRIPT, is_project_trusted=True, additional_workspace_folders=[str(link)])
+    server, rpc = _make_dummy_ls(root, config.get_absolute_additional_workspace_folders(str(root)))
+    server.config = config
+    server.ls_id = LanguageServerId.TYPESCRIPT
+    monkeypatch.setattr(
+        server, "_find_representative_source_file", TypeScriptLanguageServer._find_representative_source_file.__get__(server)
+    )
+    server._activate_additional_workspaces()
+    with server.open_file("../lib/model.ts") as buffer:
+        assert buffer.uri == (link / "model.ts").as_uri()
+        rpc.notify.did_open_text_document.assert_called_once()
+        assert rpc.notify.did_open_text_document.call_args.args[0]["textDocument"]["uri"] == buffer.uri
+
+
+@pytest.mark.parametrize("operation", ["insert", "overwrite", "locked_insert"])
+def test_saved_edit_reports_delivery_failure_without_reapplying(tmp_path: Path, operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from serena.code_editor import LanguageServerCodeEditor
+    from serena.ntfs import win32con, win32file
+    from serena.symbol import LanguageServerSymbolRetriever
+    from solidlsp.mutations import CommittedSyncFailedError
+    from test.serena.test_transactional_workspace_edit import _make_dummy_ls
+
+    file = tmp_path / "demo.py"
+    file.write_text("pass\n")
+    server, rpc = _make_dummy_ls(tmp_path)
+    server.ls_id = LanguageServerId.PYTHON
+    monkeypatch.setattr(server, "stop", MagicMock())
+    monkeypatch.setattr(server, "is_ignored_path", lambda *a, **kw: False)
+    with _workspace(tmp_path, server) as manager:
+        editor = LanguageServerCodeEditor(LanguageServerSymbolRetriever(manager._project))
+        with ExitStack() as stack, pytest.raises(CommittedSyncFailedError, match="committed to disk") as error:
+            if operation == "locked_insert":
+                # take an exclusive handle after the notification and before the buffer refresh
+                def lock_after_save(params):
+                    handle = win32file.CreateFile(str(file), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None)
+                    stack.callback(handle.Close)
+
+                rpc.notify.did_change_watched_files.side_effect = lock_after_save
+            else:
+                rpc.notify.did_change_watched_files.side_effect = [PermissionError("delivery interrupted"), None]
+            if operation == "overwrite":
+                editor.create_file(file.name, "x = 42\npass\n")
+            else:
+                editor.insert_at_line(file.name, 0, "x = 42\n")
+        assert error.value.failed_uris == [file.as_uri()]
+        assert isinstance(error.value.__cause__, PermissionError)
+        assert file.read_text() == "x = 42\npass\n"
+        assert manager.file_delivery
+        assert manager.sync_file_system_changes() == 0
+        assert not manager.file_delivery
+        assert manager.sync_file_system_changes() == 0
+        attempts = 1 if operation == "locked_insert" else 2
+        assert _events(server) == [(file.as_uri(), FileChangeType.Changed)] * attempts
+        assert file.read_text() == "x = 42\npass\n"
 
 
 def test_incomplete_recovery_retains_prior_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -99,6 +99,7 @@ from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import AuthoritativeTestImpact
 from solidlsp.util.cache import RelativePathCache
+from solidlsp.util.file_scan import FileVersion
 from solidlsp.util.pickle_util import SafePickleLoader
 from solidlsp.workspace_configuration import WorkspaceConfiguration
 
@@ -406,8 +407,8 @@ class LSPFileBuffer:
         self.abs_path = abs_path
         self.language_server = language_server
         self.uri = uri
-        self._read_file_stat: tuple[int, int] | None = None
-        self._read_file_stat_passed_to_ls: tuple[int, int] | None = None
+        self._read_file_stat: FileVersion | None = None
+        self._read_file_stat_passed_to_ls: FileVersion | None = None
         self._contents: str | None = None
         self.version = version
         self.language_id = language_id
@@ -421,10 +422,15 @@ class LSPFileBuffer:
         if open_in_ls:
             self._open_in_ls()
 
-    def _get_file_stat_signature(self) -> tuple[int, int]:
-        """Return an O(1) disk freshness signature ``(st_mtime_ns, st_size)``."""
-        stat = self.abs_path.stat()
-        return (stat.st_mtime_ns, stat.st_size)
+    def _get_file_stat_signature(self) -> FileVersion:
+        return FileVersion.from_stat(self.abs_path.stat())
+
+    @property
+    def clean_document_identity(self) -> tuple[int, int] | None:
+        """Return the file identity last sent to the server for a clean open document."""
+        if not self._is_open_in_ls or self._is_dirty_in_memory or self._read_file_stat_passed_to_ls is None:
+            return None
+        return self._read_file_stat_passed_to_ls.identity
 
     def _open_in_ls(self) -> None:
         """
@@ -502,14 +508,12 @@ class LSPFileBuffer:
         """
         self._open_in_ls()
 
-    def _invalidate_cached_data(self, file_stat: tuple[int, int] | None = None) -> None:
+    def _invalidate_cached_data(self, file_stat: FileVersion | None = None) -> None:
         """
-        Invalidates cached data (file contents, hash) if the file's ``(st_mtime_ns, st_size)``
-        signature changed since it was last read (including reverted mtimes and same-mtime size
-        changes; equal-mtime, equal-size edits are outside O(1)-stat freshness detection).
+        Invalidate cached data when the file identity, modification time or size changes.
         Unsaved in-memory edits are preserved until explicitly saved or reloaded.
 
-        :param file_stat: the current ``(st_mtime_ns, st_size)`` signature if already read
+        :param file_stat: the current disk version if already read
         """
         if self._is_dirty_in_memory:
             return
@@ -614,7 +618,7 @@ class LSPFileBuffer:
         return LSPFileBufferState(
             contents=self._contents,
             version=self.version,
-            read_file_stat=self._read_file_stat,
+            read_file_stat=self._read_file_stat.signature if self._read_file_stat is not None else None,
             encoding=self.encoding,
         )
 
@@ -1868,7 +1872,7 @@ class SolidLanguageServer(ABC):
             rel_path = PathUtils.get_relative_path(source_file, self.repository_root_path) or source_file
             log.info("Opening %s to trigger project loading for %s", rel_path, os.path.basename(additional_workspace))
 
-            abs_path = pathlib.Path(source_file).resolve()
+            abs_path = self._resolve_workspace_relative_path(rel_path)
             uri = self._create_document_uri(abs_path)
             language_id = self._get_language_id_for_file(rel_path)
 
@@ -2746,6 +2750,12 @@ class SolidLanguageServer(ABC):
                 if self._reservation_path_identities(fb.abs_path) & target_identities:
                     return fb
         return None
+
+    def clean_document_identities(self) -> dict[Path, tuple[int, int]]:
+        """Snapshot the bindings of clean open documents by their lexical paths."""
+        _, lock, _, _ = self._ensure_reservation_state()
+        with lock:
+            return {fb.abs_path: identity for fb in self.open_file_buffers.values() if (identity := fb.clean_document_identity) is not None}
 
     def resync_open_buffer_for_path(self, abs_path: Path, *, force: bool = False, reload_clean: bool = False) -> bool:
         """

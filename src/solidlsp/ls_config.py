@@ -9,12 +9,15 @@ import importlib
 import logging
 import os
 import re
+import stat
 import threading
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Self
+
+from solidlsp.util.file_scan import FileVersion
 
 if TYPE_CHECKING:
     from solidlsp import SolidLanguageServer
@@ -39,8 +42,8 @@ class FilenameMatcher:
         self._file_extensions = list(set(file_extensions)) if case_sensitive else list(set(ext.lower() for ext in file_extensions))
         self._case_sensitive = case_sensitive
         self._shebang_interpreters = tuple(shebang_interpreters)
-        self._shebang_verdicts: dict[str, tuple[float, bool]] = {}
-        """cache of shebang sniffs, absolute path -> (mtime, verdict): a traversal asks about the same file more than once"""
+        self._shebang_verdicts: dict[str, tuple[FileVersion, bool]] = {}
+        """Cache the interpreter match for each file version during traversal."""
         # Snapshot of the initial configuration, used by ``reset``. Relevant for matchers that are
         # per-language singletons (see ``LanguageServerId.get_source_fn_matcher``): extensions added
         # via ``add_extensions`` for one project must not leak into the next, so the singleton is reset
@@ -132,16 +135,17 @@ class FilenameMatcher:
         if not self._shebang_interpreters or os.path.splitext(os.path.basename(path))[1]:
             return False
         try:
-            mtime = os.path.getmtime(path)
+            info = os.stat(path)
         except OSError:
             return False  # not an existing path (a bare filename, a directory that vanished): nothing to sniff
-        if not os.path.isfile(path):
+        if not stat.S_ISREG(info.st_mode):
             return False
+        version = FileVersion.from_stat(info)
         cached = self._shebang_verdicts.get(path)
-        if cached is not None and cached[0] == mtime:
+        if cached is not None and cached[0] == version:
             return cached[1]
         verdict = self._shebang_interpreter_of(path) in self._shebang_interpreters
-        self._shebang_verdicts[path] = (mtime, verdict)
+        self._shebang_verdicts[path] = (version, verdict)
         return verdict
 
     @classmethod
