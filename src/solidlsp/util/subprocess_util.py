@@ -8,6 +8,7 @@ import signal
 import subprocess
 import threading
 from collections.abc import Callable
+from importlib import import_module
 from time import monotonic
 from typing import IO, TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -124,21 +125,50 @@ def convert_shell_cmd(cmd: str | list[str]) -> str:
     return oslex.join(cmd) if isinstance(cmd, list) else cmd
 
 
+class _WindowsJob:
+    """
+    A Windows job object which holds a process and the processes started by it, directly or indirectly, and ends all of them
+    when it is closed. The operating system closes it when this process ends, even if this process is terminated forcefully.
+    Processes remain in the job when the process which started them has exited.
+    """
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        """
+        :param process: the process to hold, which must not have started any processes yet
+        """
+        win32job = import_module("win32job")
+
+        self._handle = win32job.CreateJobObject(None, "")
+        limits = win32job.QueryInformationJobObject(self._handle, win32job.JobObjectExtendedLimitInformation)
+        # a process can leave the job only if it is started with the explicit request to do so, as shared background services may be
+        limits["BasicLimitInformation"]["LimitFlags"] = win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        win32job.SetInformationJobObject(self._handle, win32job.JobObjectExtendedLimitInformation, limits)
+        win32job.AssignProcessToJobObject(self._handle, int(process._handle))  # ty: ignore[unresolved-attribute]
+
+    def close(self) -> None:
+        """
+        Ends all processes that are still in the job.
+        """
+        self._handle.Close()
+
+
 class ManagedSubprocess(Generic[TStream], ToStringMixin):
     """
     Represents a subprocess.Popen instance with additional lifecycle management, including the ability to terminate the process
     and its children gracefully, with a fallback to forceful termination if necessary.
     """
 
-    def __init__(self, popen: subprocess.Popen[TStream], name: str, start_new_session: bool) -> None:
+    def __init__(self, popen: subprocess.Popen[TStream], name: str, start_new_session: bool, job: _WindowsJob | None = None) -> None:
         """
         :param popen: the subprocess.Popen instance representing the launched process
         :param name: the name of the process (used for logging purposes); should start with a capital letter
         :param start_new_session: whether the process was launched in its own session, i.e. whether it is the
             leader of its own process group
+        :param job: the job object holding the process, if any
         """
         self._popen = popen
         self._name = name
+        self._job = job
 
         # a process launched with start_new_session=True is its own group leader, so its PGID is its PID
         self._process_group_id = popen.pid if (start_new_session and os.name == "posix") else None
@@ -180,12 +210,17 @@ class ManagedSubprocess(Generic[TStream], ToStringMixin):
 
         :param timeout: the time, in seconds, to wait for the process to terminate gracefully before killing it
         """
-        terminate_process_tree_with_kill_fallback(
-            self._popen,
-            terminate_timeout=timeout,
-            process_name=self._name,
-            process_group_id=self._process_group_id,
-        )
+        try:
+            terminate_process_tree_with_kill_fallback(
+                self._popen,
+                terminate_timeout=timeout,
+                process_name=self._name,
+                process_group_id=self._process_group_id,
+            )
+        finally:
+            # end processes which are no longer connected to the process tree because their parent has exited
+            if self._job is not None:
+                self._job.close()
 
 
 class ManagedSubprocessLauncher:
@@ -202,6 +237,9 @@ class ManagedSubprocessLauncher:
 
     _PR_SET_PDEATHSIG = 1
     """the PR_SET_PDEATHSIG option value for prctl(2)"""
+
+    _CREATE_SUSPENDED = 0x4
+    """the Windows process creation flag with which a process does not run until it is resumed"""
 
     _instance: "ManagedSubprocessLauncher | None" = None
     _instance_lock = threading.Lock()
@@ -276,6 +314,10 @@ class ManagedSubprocessLauncher:
         kwargs["start_new_session"] = start_new_session
         if use_pdeathsig:
             kwargs["preexec_fn"] = self._set_pdeathsig_on_parent_exit
+        use_job = platform.system() == "Windows"
+        if use_job:
+            # hold the process until it is in the job, because the processes it started before would not be
+            kwargs["creationflags"] |= self._CREATE_SUSPENDED
 
         def do_popen() -> ManagedSubprocess[bytes]:
             popen = cast(
@@ -291,7 +333,8 @@ class ManagedSubprocessLauncher:
                     **kwargs,
                 ),
             )
-            return ManagedSubprocess(popen, name, start_new_session)
+            job = self._hold_in_job_and_resume(popen, name) if use_job else None
+            return ManagedSubprocess(popen, name, start_new_session, job)
 
         # perform the actual Popen call, funneling the fork() through the dedicated spawner thread
         # when pdeathsig applies
@@ -303,6 +346,21 @@ class ManagedSubprocessLauncher:
                     self._spawner = self._PDeathSigSpawner()
                 spawner = self._spawner
             return spawner.spawn(do_popen)
+
+    @staticmethod
+    def _hold_in_job_and_resume(popen: subprocess.Popen, name: str) -> _WindowsJob | None:
+        """
+        :param popen: a process that was created suspended
+        :param name: the name of the process
+        :return: the job object which holds the process, or None if it could not be put into one
+        """
+        try:
+            return _WindowsJob(popen)
+        except Exception as e:
+            log.warning("%s is not protected against outliving this process: %s", name, e)
+            return None
+        finally:
+            psutil.Process(popen.pid).resume()
 
     class _PDeathSigSpawner:
         """

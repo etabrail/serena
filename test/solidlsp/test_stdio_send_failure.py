@@ -17,7 +17,6 @@ is restarted before a request is sent.
 """
 
 import logging
-import platform
 import subprocess
 import sys
 import textwrap
@@ -204,12 +203,6 @@ def test_is_running_is_false_once_process_exits_while_child_holds_pipes(exited_l
     assert _wait_until(lambda: not exited_launcher.server.is_running())
 
 
-@pytest.mark.xfail(
-    platform.system() == "Windows",
-    reason="without POSIX process groups, cleanup finds children only through the exited launcher, so they leak",
-    raises=AssertionError,
-    strict=True,
-)
 def test_stop_terminates_surviving_children_of_exited_process(exited_launcher: _ExitedLauncher) -> None:
     assert _wait_until(lambda: not exited_launcher.server.is_running())
 

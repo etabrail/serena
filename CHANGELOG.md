@@ -6,6 +6,7 @@ Status of the `main` branch. Changes prior to the next official version change w
   - Performance: MATLAB field-usage rendering now skips impossible detailed bodies and can retain every occurrence by storing repeated source lines and site contexts in optional shared display tables.
   - Improve the guidance on renaming symbols: the `replace_in_files` description no longer recommends the tool for renames,
     while the editing mode and the CLI agent contexts direct agents to the rename tool and say how to proceed if it refuses
+  - Fix: on Windows, processes started by a language server, such as MATLAB, could keep running after Serena ended or was killed
   - Fix: project and mode prompts in multi-project tools mode now reflect project-excluded tools and no longer
     discourage verifying edits (#2334)
   - Fix: normalize Windows path separators in document-symbol cache keys, avoiding duplicate entries and redundant
