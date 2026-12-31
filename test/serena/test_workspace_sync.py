@@ -403,7 +403,7 @@ def test_recovery_retains_old_view_and_held_writer(tmp_path: Path, monkeypatch: 
     with source.open("rb"), _workspace(tmp_path, server) as manager:
         with monkeypatch.context() as scoped:
             if reason != "unavailable":
-                scoped.setattr(NtfsJournal, "read", lambda self, tracked: VolumeChanges(recovery=reason))
+                scoped.setattr(NtfsJournal, "read", lambda self, tracked, *, after_edit: VolumeChanges(recovery=reason))
             removed.unlink()
             source.write_text("value = 10")
             assert manager.sync_file_system_changes() == 2
@@ -1208,33 +1208,78 @@ def test_transaction_observes_disk_before_acknowledgement(
         assert last == [{"uri": source.as_uri(), "type": expected}]
 
 
+class _JournalWrites:
+    """Supply one file's write records at controlled positions in a busy journal."""
+
+    def __init__(self, source: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from serena.ntfs import win32file
+
+        self._source = source
+        self._position = 1000
+        self._records = b""
+        self._original = win32file.DeviceIoControl
+        monkeypatch.setattr(win32file, "DeviceIoControl", self._device_call)
+
+    def write(self, *, closed: bool = True, distance: int = 64) -> None:
+        self._position += distance
+        record = struct.pack(
+            "<IHHQQqqIIIIHH",
+            64,
+            2,
+            0,
+            self._source.stat().st_ino,
+            self._source.parent.stat().st_ino,
+            self._position - 64,
+            0,
+            0x80000001 if closed else 1,
+            0,
+            0,
+            0,
+            0,
+            60,
+        )
+        self._records += record.ljust(64, b"\0")
+
+    def _device_call(self, handle, command, data, *args):
+        if command == NtfsJournal._QUERY:
+            return struct.pack("<Qqqq", 1, 0, self._position, 0)
+        if command == NtfsJournal._READ:
+            records, self._records = self._records, b""
+            return struct.pack("<q", self._position) + records
+        return self._original(handle, command, data, *args)
+
+
+def test_acknowledged_edit_survives_unrelated_journal_traffic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report only later writes, even when unrelated records exceed the small workspace scan budget."""
+    source = tmp_path / "main.py"
+    source.write_text("x = 1")
+    server = _server()
+    journal = _JournalWrites(source, monkeypatch)
+    with _workspace(tmp_path, server) as manager:
+        for later_write in (False, True):
+            source.write_text("x = 2")
+            journal.write(distance=512 * 1024)
+            manager.send_project_file_events([LanguageServerFileChangeEvent(source.name, FileChangeType.Changed)])
+            if later_write:
+                saved = source.stat()
+                source.write_text("x = 3")
+                os.utime(source, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+                journal.write()
+            assert manager.sync_file_system_changes() == int(later_write)
+            assert manager.sync_file_system_changes() == 0
+
+
 @pytest.mark.parametrize("prior_data", [True, False])
 def test_close_summary_delivers_equal_stat_write_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_data: bool) -> None:
-    from serena.ntfs import win32file
-
     source = tmp_path / "main.py"
     source.write_text("pass")
     server = _server()
-    original = win32file.DeviceIoControl
-    position = 1000
-    reasons = [1, 0x80000001] if prior_data else [0x80000001]
-
-    def device_call(handle, command, data, *args):
-        if command == NtfsJournal._QUERY:
-            return struct.pack("<Qqqq", 1, 0, position, 0)
-        if command == NtfsJournal._READ:
-            record = struct.pack(
-                "<IHHQQqqIIIIHH", 64, 2, 0, source.stat().st_ino, tmp_path.stat().st_ino, position - 64, 0, reasons.pop(0), 0, 0, 0, 0, 60
-            )
-            return struct.pack("<q", position) + record.ljust(64, b"\0")
-        return original(handle, command, data, *args)
-
-    monkeypatch.setattr(win32file, "DeviceIoControl", device_call)
+    journal = _JournalWrites(source, monkeypatch)
     with _workspace(tmp_path, server) as manager:
-        position += 64
+        journal.write(closed=not prior_data)
         assert manager.sync_file_system_changes() == 1
         if prior_data:
-            position += 64
+            journal.write()
         assert manager.sync_file_system_changes() == 0
         assert manager.sync_file_system_changes() == 0
     assert _events(server) == [(source.as_uri(), FileChangeType.Changed)]

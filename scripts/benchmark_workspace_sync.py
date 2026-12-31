@@ -284,8 +284,8 @@ def worker(args):
                     path = root / "file0.py"
                     read = NtfsJournal.read
 
-                    def gap(cursor, tracked):
-                        result = read(cursor, tracked)
+                    def gap(cursor, tracked, *, after_edit):
+                        result = read(cursor, tracked, after_edit=after_edit)
                         result.recovery = "injected gap"
                         return result
 

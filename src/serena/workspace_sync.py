@@ -469,7 +469,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                         check.add(source)
                         if source.tracking_key is not None:
                             self._writes.add(source.tracking_key)
-            changes = volume.journal.read(volume.references.keys())
+            changes = volume.journal.read(volume.references.keys(), after_edit=bool(volume.acknowledged))
             self._namespace_changed |= bool(changes.directories or changes.recovery)
             self._matlab_paths_changed |= bool(changes.recovery)
             acknowledged, volume.acknowledged = volume.acknowledged, {}

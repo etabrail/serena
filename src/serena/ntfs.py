@@ -160,6 +160,7 @@ class NtfsJournal:
     _NEXT = struct.Struct("<q")
     _NAMESPACE = 0x100 | 0x200 | 0x1000 | 0x2000 | 0x10000 | 0x100000  # create, delete, rename, hard link, reparse
     _BUFFER_SIZE = 65536
+    _MAX_INTERVAL = 32 << 20
 
     def __init__(self, mount: str) -> None:
         self._unclosed_writes: set[int] = set()
@@ -278,18 +279,24 @@ class NtfsJournal:
         """
         self._unclosed_writes.add(number)
 
-    def read(self, tracked: Set[int]) -> VolumeChanges:
-        """Consume a bounded interval. A gap requires rebuilding the covered trees."""
+    def read(self, tracked: Set[int], *, after_edit: bool = False) -> VolumeChanges:
+        """Consume a bounded interval. A gap requires rebuilding the covered trees.
+
+        :param after_edit: retain write positions to distinguish acknowledged edits from subsequent saves
+        """
         changes = VolumeChanges()
         self._unclosed_writes = {number for number in self._unclosed_writes if number in tracked}
         try:
             journal_id, first, end, valid = self._query()
             start = self._position
             changes.distance = end - start
+            # a rescan loses the order of writes across an edit boundary
+            limit = self._MAX_INTERVAL
+            if not after_edit:
+                limit = min(limit, max(self._BUFFER_SIZE, len(tracked) * 24 * 1024))
             if journal_id != self._journal_id or not max(first, valid) <= start <= end:
                 changes.recovery = "journal discontinuity"
-            elif changes.distance > min(32 << 20, max(self._BUFFER_SIZE, len(tracked) * 24 * 1024)):
-                # A scan costs roughly as much as parsing 24 KiB per entry on our Windows fixture.
+            elif changes.distance > limit:
                 changes.recovery = "journal backlog"
             else:
                 while start < end:
