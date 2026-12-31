@@ -3073,13 +3073,8 @@ def test_matlab_mutation_rejects_inconsistent_source_identity(tmp_path: pathlib.
     server.send_request.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["code", "reasonCode", "scan", "blockingSites", "failedFiles", "skippedFiles", "unresolvedCandidates"])
-def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, field: str) -> None:
-    """Each refusal identifies its cause and all available evidence, including empty collections."""
-    ls, server, root = _setup_mutation_server(tmp_path)
-    path = root / "demo.m"
-    path.write_bytes(b"function demo()\nend\n")
-    payload: dict[str, Any] = {
+def _safe_delete_refusal() -> dict[str, Any]:
+    return {
         "outcome": "refused",
         "code": "unsupported",
         "reasonCode": "constructor_only_delete",
@@ -3089,9 +3084,30 @@ def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, fi
         "skippedFiles": [],
         "unresolvedCandidates": [],
     }
+
+
+@pytest.mark.parametrize("field", ["code", "reasonCode", "scan", "blockingSites", "failedFiles", "skippedFiles", "unresolvedCandidates"])
+def test_matlab_safe_delete_requires_complete_refusal(tmp_path: pathlib.Path, field: str) -> None:
+    """Each refusal identifies its cause and all available evidence, including empty collections."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\n")
+    payload = _safe_delete_refusal()
     del payload[field]
     server.send_request.return_value = payload
     with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation"):
+        ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, path.name))
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_matlab_safe_delete_rejects_rename_collisions(tmp_path: pathlib.Path, populated: bool) -> None:
+    """Only rename refusals can include the collisions field."""
+    ls, server, root = _setup_mutation_server(tmp_path)
+    path = root / "demo.m"
+    path.write_bytes(b"function demo()\nend\n")
+    collision = {"kind": "destination_conflict", "cause": "builtin_shadowing", "uri": path.as_uri()}
+    server.send_request.return_value = {**_safe_delete_refusal(), "collisions": [collision] if populated else []}
+    with pytest.raises(SolidLSPException, match="incorrect fields for safeDelete refusal"):
         ls.get_authoritative_mutations().plan_safe_delete(_mutation_position(ls, path.name))
 
 
@@ -3306,13 +3322,19 @@ def test_matlab_plan_rejects_unknown_edit_coordinates(tmp_path: pathlib.Path, ex
         ls.get_authoritative_mutations().plan_rename(_mutation_position(ls, path.name), "renamed")
 
 
-@pytest.mark.parametrize("field", ["blockingSites", "collisions", "unresolvedCandidates"])
+@pytest.mark.parametrize(
+    ("operation", "field"),
+    [
+        ("rename", "blockingSites"),
+        ("rename", "collisions"),
+        ("rename", "unresolvedCandidates"),
+        ("safeDelete", "blockingSites"),
+        ("safeDelete", "unresolvedCandidates"),
+    ],
+)
 @pytest.mark.parametrize("extra_at", ["record", "position"])
-@pytest.mark.parametrize("operation", ["rename", "safeDelete"])
 def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, field: str, extra_at: str, operation: str) -> None:
     """A refusal with unexpected fields must surface a protocol error."""
-    if field == "collisions" and operation == "safeDelete":
-        pytest.skip("Safe delete refusals never carry collisions.")
     ls, server, root = _setup_mutation_server(tmp_path)
     path = root / "demo.m"
     path.write_bytes(b"function demo()\nend\n")
@@ -3323,11 +3345,9 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
     if field == "blockingSites":
         record["role"] = "identifier"
     elif field == "collisions":
-        record.update(kind="destination_conflict", cause="builtin_shadowing")
+        record.update(kind="site_conflict", cause="step10_builtin_capture")
     elif field == "unresolvedCandidates":
         record.update(expression="demo", causeCode="unverified_reference")
-    nested = record if extra_at == "record" else record["range"]["start"]
-    nested["extra"] = True
     payload: dict[str, Any] = {
         "outcome": "refused",
         "code": "partial",
@@ -3343,11 +3363,19 @@ def test_matlab_plan_rejects_unknown_diagnostic_fields(tmp_path: pathlib.Path, f
     payload[field] = [record]
     server.send_request.return_value = payload
     target = _mutation_position(ls, path.name)
-    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+    mutations = ls.get_authoritative_mutations()
+
+    def request_refusal() -> None:
         if operation == "rename":
-            ls.get_authoritative_mutations().plan_rename(target, "disp")
+            assert isinstance(mutations.plan_rename(target, "disp"), RenameRefusal)
         else:
-            ls.get_authoritative_mutations().plan_safe_delete(target)
+            assert isinstance(mutations.plan_safe_delete(target), SafeDeleteRefusal)
+
+    request_refusal()
+    nested = record if extra_at == "record" else record["range"]["start"]
+    nested["extra"] = True
+    with pytest.raises(SolidLSPException, match="Invalid matlab/planMutation response"):
+        request_refusal()
 
 
 def test_matlab_rename_checks_both_paths_of_each_collision(tmp_path: pathlib.Path) -> None:
