@@ -100,7 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: "${{ matrix.python-version }}"
       - uses: actions/setup-go@v5
@@ -132,7 +132,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
       - name: Cache uv virtualenv
         id: cache-uv
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: .venv
           key: uv-venv-${{ runner.os }}-${{ matrix.python-version }}-lock-${{ hashFiles('uv.lock') }}
@@ -159,7 +159,7 @@ jobs:
       - name: Cache Go binaries
         if: matrix.batch == 'native'
         id: cache-go-binaries
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: |
             ~/go/bin
@@ -213,6 +213,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+      - name: Set up Coursier for Scala integration tests
+        if: matrix.batch == 'jvm'
+        uses: coursier/setup-action@v3
+        with:
+          apps: ''
       - name: Setup .NET SDK (for F#, C# and VB.NET languages)
         if: matrix.batch == 'jvm'
         uses: actions/setup-dotnet@v4
@@ -244,7 +249,7 @@ jobs:
       - name: Cache Swift toolchain (swiftly)
         if: runner.os == 'macOS' && matrix.batch == 'native'
         id: cache-swiftly
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           # macOS keeps the toolchain (incl. sourcekit-lsp) under ~/Library/Developer/Toolchains,
           # NOT under ~/.swiftly -- both must be cached or the toolchain is lost on restore.
@@ -296,7 +301,7 @@ jobs:
       - name: Cache ZLS (Zig Language Server)
         if: matrix.batch == 'native'
         id: cache-zls
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: ~/.zls
           key: zls-${{ runner.os }}-0.14.0
@@ -484,7 +489,7 @@ jobs:
       - name: Cache Free Pascal Compiler
         if: matrix.batch == 'native'
         id: cache-fpc
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: |
             ~/fpc
@@ -668,7 +673,7 @@ jobs:
       - name: Cache R packages (languageserver + its deps)
         if: matrix.batch == 'niche'
         id: cache-r
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           # setup-r exports R_LIBS_USER as $RUNNER_TEMP/Library (a stable path) and re-exports it on
           # every run -- including cache hits -- so R finds the restored packages with no extra env.
@@ -703,7 +708,7 @@ jobs:
       - name: Cache Perl::LanguageServer (~/perl5)
         if: matrix.batch == 'niche' && runner.os != 'Windows'
         id: cache-perl
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: ~/perl5
           key: perl-ls-${{ runner.os }}-v1
@@ -734,7 +739,7 @@ jobs:
       - name: Cache Angular test repo node_modules
         if: matrix.batch == 'catch-all'
         id: cache-angular-npm
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           path: test/resources/repos/angular/test_repo/node_modules
           key: angular-npm-${{ runner.os }}-lock-${{ hashFiles('test/resources/repos/angular/test_repo/package-lock.json') }}
@@ -748,7 +753,7 @@ jobs:
           fi
       - name: Cache language servers
         id: cache-language-servers
-        uses: actions/cache@v3
+        uses: actions/cache@v5
         with:
           # JDTLS workspaces contain mutable Eclipse/Buildship runtime state.
           # Cache the installed servers, but create each JDTLS workspace locally.
