@@ -7,6 +7,8 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
+import time
 from enum import Enum
 
 import psutil
@@ -668,7 +670,8 @@ class ScalaLanguageServer(SolidLanguageServer):
                 "icons": "unicode",
                 "inputBoxProvider": False,
                 "isVirtualDocumentSupported": False,
-                "isExitOnShutdown": True,
+                # Let Metals reply to shutdown before the client sends exit.
+                "isExitOnShutdown": False,
                 "isHttpEnabled": True,
                 "openFilesOnRenameProvider": False,
                 "quickPickProvider": False,
@@ -704,11 +707,27 @@ class ScalaLanguageServer(SolidLanguageServer):
         # begins after the didOpen that precedes this call.
         # Metals pauses between its phases (it imports the build, then indexes, then compiles each module),
         # so it is done only if nothing new begins for a while.
-        self._progress.wait_until_idle(
+        deadline = time.monotonic() + self._indexing_timeout
+        outcome = self._progress.wait_until_idle(
             self._indexing_timeout, start_grace=self._indexing_start_grace, quiet_period=self._indexing_quiet_period
         )
+        # After sbt finishes, a cold Bloop server can take longer than the quiet period
+        # to connect. Metals keeps the open file's module in the importing state until
+        # its build target is available.
+        if outcome.is_ready() and not self._module_ready.is_set():
+            self._wait_for_signal(self._module_ready, max(0.0, deadline - time.monotonic()))
         self._has_waited_for_cross_file_references = True
+
+    def _handle_metals_status(self, params: dict) -> None:
+        if params.get("statusType") == "module":
+            if params.get("text") == "importing...":
+                self._module_ready.clear()
+            else:
+                self._module_ready.set()
 
     @override
     def _prepare_launch(self) -> None:
+        self._module_ready = threading.Event()
+        self._module_ready.set()
+        self.server.on_notification("metals/status", self._handle_metals_status)
         self.server.on_request("window/showMessageRequest", self._answer_show_message_request)

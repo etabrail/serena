@@ -252,17 +252,16 @@ class TestCleanupStaleLock:
 
     def test_returns_false_on_permission_error(self, tmp_path: Path) -> None:
         """Should return False when file can't be removed due to permissions."""
-        if os.name == "nt":
-            pytest.skip("Permission test not reliable on Windows")
-
         lock_path = tmp_path / "metals.mv.db.lock.db"
         lock_path.touch()
-        # Make parent directory read-only
-        tmp_path.chmod(0o555)
+        # Windows checks the file's read-only attribute. POSIX checks the parent directory.
+        protected = lock_path if os.name == "nt" else tmp_path
+        original_mode = protected.stat().st_mode
+        protected.chmod(original_mode & ~0o222)
 
         try:
             result = cleanup_stale_lock(lock_path)
             assert result is False
             assert lock_path.exists()
         finally:
-            tmp_path.chmod(0o755)
+            protected.chmod(original_mode)

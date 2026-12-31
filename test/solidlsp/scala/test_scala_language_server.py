@@ -1,25 +1,46 @@
-import os
+import shutil
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from solidlsp.language_servers.scala_language_server import ScalaLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
+from solidlsp.ls_exceptions import SolidLSPException
 from solidlsp.settings import SolidLSPSettings
 from test.solidlsp.util.diagnostics import assert_file_diagnostics
 
-pytest.skip("Scala must be compiled for these tests to run through, which is a huge hassle", allow_module_level=True)
+SCALA_PROJECT = Path(__file__).resolve().parents[2] / "resources" / "repos" / "scala"
 
-MAIN_FILE_PATH = os.path.join("src", "main", "scala", "com", "example", "Main.scala")
+PACKAGE = Path("src/main/scala/com/example")
+MAIN_FILE_PATH = str(PACKAGE / "Main.scala")
 
 pytestmark = pytest.mark.scala
 
 
 @pytest.fixture(scope="module")
-def scala_ls():
-    repo_root = os.path.abspath("test/resources/repos/scala")
+def scala_ls(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ScalaLanguageServer]:
+    if not shutil.which("java"):
+        pytest.skip("Scala integration tests require a JDK.")
+
+    # Import a fresh build so Metals and sbt never write into the checkout.
+    repo_root = tmp_path_factory.mktemp("scala")
+    shutil.copytree(SCALA_PROJECT / "src", repo_root / "src")
+    shutil.copy(SCALA_PROJECT / "build.sbt", repo_root)
+    (repo_root / "project").mkdir()
+    shutil.copy(SCALA_PROJECT / "project/build.properties", repo_root / "project")
+
     config = LanguageServerConfig(ls_id=LanguageServerId.SCALA)
-    solidlsp_settings = SolidLSPSettings()
-    ls = ScalaLanguageServer(config, repo_root, solidlsp_settings)
+    settings = SolidLSPSettings(
+        project_data_path=str(repo_root),
+        ls_specific_settings={LanguageServerId.SCALA: {"terminate_bloop_on_stop": True}},
+    )
+    try:
+        ls = ScalaLanguageServer(config, str(repo_root), settings)
+    except SolidLSPException as exc:
+        if "Coursier is not installed" in str(exc):
+            pytest.skip("Scala integration tests require Metals or Coursier.")
+        raise
 
     with ls.start_server_context():
         yield ls
@@ -41,9 +62,9 @@ def test_scala_document_symbols(scala_ls):
     assert symbol_names[9] == "field1"  # confirm https://github.com/oraios/serena/issues/688
 
 
-def test_scala_references_within_same_file(scala_ls):
-    """Test finding references within the same file."""
-    definitions = scala_ls.request_definition(MAIN_FILE_PATH, 12, 23)
+def test_scala_definition_within_same_file(scala_ls):
+    """Find the definition of add in the same file."""
+    definitions = scala_ls.request_definition(MAIN_FILE_PATH, 12, 15)
     first_def = definitions[0]
     assert first_def["uri"].endswith("Main.scala")
     assert first_def["range"]["start"]["line"] == 16
@@ -53,6 +74,9 @@ def test_scala_references_within_same_file(scala_ls):
 
 
 def test_scala_find_definition_and_references_across_files(scala_ls):
+    references = scala_ls.request_references(str(PACKAGE / "Utils.scala"), 7, 6)
+    assert any(ref["uri"].endswith("Main.scala") and ref["range"]["start"] == {"line": 8, "character": 23} for ref in references)
+
     definitions = scala_ls.request_definition(MAIN_FILE_PATH, 8, 25)
     assert len(definitions) == 1
 
@@ -65,9 +89,12 @@ def test_scala_find_definition_and_references_across_files(scala_ls):
 
 
 def test_file_diagnostics(scala_ls) -> None:
-    assert_file_diagnostics(
-        scala_ls,
-        "src/main/scala/com/example/DiagnosticsSample.scala",
-        (),
-        min_count=1,
-    )
+    # Finish the initial build before adding a source with deliberate errors.
+    scala_ls.request_references(MAIN_FILE_PATH, 16, 6)
+    sample = PACKAGE / "DiagnosticsSample.scala"
+    target = Path(scala_ls.repository_root_path) / sample
+    shutil.copy(SCALA_PROJECT / "test_repo" / sample, target)
+    try:
+        assert_file_diagnostics(scala_ls, str(sample), ("missingGreeting",))
+    finally:
+        target.unlink()
