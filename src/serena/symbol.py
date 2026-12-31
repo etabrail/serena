@@ -3091,6 +3091,10 @@ class SymbolDictGrouper(Generic[TSymbolDict], ABC):
         return item
 
     @property
+    def is_enabled(self) -> bool:
+        return self._is_enabled
+
+    @property
     def groups_by_file(self) -> bool:
         return self._is_enabled and self._group_keys[:1] == ["relative_path"]
 

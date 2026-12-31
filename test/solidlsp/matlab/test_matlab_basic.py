@@ -448,7 +448,7 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         """Keep the current target, caller order and snippets across edits and overlapping reads."""
         import json
 
-        from serena.tools import FindReferencingSymbolsTool
+        from serena.tools import FindReferencingSymbolsTool, GetSymbolsOverviewTool
 
         root = tmp_path / "project"
         root.mkdir()
@@ -472,6 +472,20 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         try:
             initial = callers()
             assert list(json.loads(initial)) == [last.name]
+
+            # the same query can request a flat list or a grouped result
+            assert callers() == initial
+            with refs.symbol_dict_grouper.disabled_context():
+                assert json.loads(callers())[0]["relative_path"] == last.name
+            assert callers() == initial
+
+            overview = GetSymbolsOverviewTool(agent)
+            grouped = overview.apply(target.name)
+            assert isinstance(json.loads(grouped), dict)
+            with overview.symbol_dict_grouper.disabled_context():
+                assert isinstance(json.loads(overview.apply(target.name)), list)
+            assert overview.apply(target.name) == grouped
+
             first.write_text(source.replace("omega", "alpha").replace("11", "12"))
             both = callers()
             assert list(json.loads(both)) == [first.name, last.name]

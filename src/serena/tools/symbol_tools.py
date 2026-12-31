@@ -70,7 +70,11 @@ class GetSymbolsOverviewTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :return: a JSON object containing symbols grouped by kind in a compact format.
         """
         with WorkspaceRead.request(self.project, relative_path, overview=True) as read:
-            if (cached := read.prepare(depth, max_answer_chars, self.agent.serena_config.default_max_tool_answer_chars)) is not None:
+            if (
+                cached := read.prepare(
+                    depth, max_answer_chars, self.agent.serena_config.default_max_tool_answer_chars, self.symbol_dict_grouper.is_enabled
+                )
+            ) is not None:
                 return cached
             result = self._api().get_symbols_overview(relative_path, depth=depth, max_answer_chars=max_answer_chars)
             return read.render(result)
@@ -213,6 +217,7 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                     max_answer_chars,
                     require_complete,
                     self.agent.serena_config.default_max_tool_answer_chars,
+                    self.symbol_dict_grouper.is_enabled,
                 )
             ) is not None:
                 return cached
