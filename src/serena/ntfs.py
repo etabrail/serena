@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read the existing NTFS change journal as an ordinary user."""
 
+import json
+import logging
+import os
 import struct
+import subprocess
+import sys
 from collections.abc import Set
 from contextlib import closing
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from uuid import uuid4
 
 # The PyWin32 extension modules are present only on Windows.
 win32api = import_module("win32api")
@@ -14,6 +20,115 @@ win32con = import_module("win32con")
 win32event = import_module("win32event")
 win32file = import_module("win32file")
 winerror = import_module("winerror")
+
+
+class NtfsSourceGuards:
+    """Maintain stream coverage in an isolated completion worker.
+
+    The editor must be able to finish a save while Serena holds the GIL.
+    The event and process handle let an unchanged poll run entirely locally.
+    Commands run under the project's poll lock. Closing stdin also releases
+    guards when the parent exits unexpectedly.
+    """
+
+    def __init__(self) -> None:
+        name = rf"Local\SerenaSources-{os.getpid()}-{uuid4()}"
+        self._signal = win32event.CreateEvent(None, True, False, name)
+        self._covered: set[int] = set()
+        self._retired: set[int] = set()
+        self._worker: subprocess.Popen[bytes] | None = None
+        try:
+            # isolate the worker from project imports and avoid loading unrelated site startup hooks
+            extensions = Path(str(win32file.__file__)).parent
+            modules = Path(str(win32con.__file__)).parent
+            dlls = Path(str(import_module("pywintypes").__file__)).parent
+            self._worker = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    str(Path(__file__).with_name("ntfs_guard.py")),
+                    name,
+                    str(dlls),
+                    str(extensions),
+                    str(modules),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError:
+            logging.getLogger(__name__).warning("Cannot start NTFS source guards. Rechecking MATLAB files.", exc_info=True)
+
+    def _send(self, command: object) -> set[int] | None:
+        worker = self._worker
+        if worker is None:
+            return None
+        assert worker.stdin is not None and worker.stdout is not None
+        try:
+            worker.stdin.write(json.dumps(command).encode("ascii") + b"\n")
+            worker.stdin.flush()
+            if reply := worker.stdout.readline():
+                return set(json.loads(reply))
+        except OSError:
+            pass
+        self._stop()
+        return None
+
+    def unchanged(self) -> bool:
+        return (
+            self._worker is not None
+            and self._worker.poll() is None
+            and win32event.WaitForSingleObject(self._signal, 0) == win32event.WAIT_TIMEOUT
+        )
+
+    def drain(self) -> set[int]:
+        """Consume breaks, treating worker exit as lost coverage for every guarded file."""
+        if self.unchanged():
+            return set()
+        broken = self._send(None)
+        if broken is None:
+            broken, self._covered = self._covered, set()
+        else:
+            self._covered.difference_update(broken)
+        return broken
+
+    def retire(self, number: int) -> None:
+        """Defer release until reconciliation can distinguish removal from a refresh."""
+        self._retired.add(number)
+
+    def reset(self) -> None:
+        self._retired.update(self._covered)
+
+    def reconcile(self, sources: dict[int, Path]) -> set[int]:
+        """Install new guards in one batch. Return identities that still need observation."""
+        self._retired.difference_update(sources)
+        removed = self._retired & self._covered
+        self._retired.clear()
+        added = [(n, str(p)) for n, p in sources.items() if n not in self._covered]
+        if not removed and not added:
+            return set()
+        self._covered.difference_update(removed)
+        failed = self._send((added, list(removed)))
+        if failed is None:
+            return set(sources)
+        self._covered.update(n for n, _ in added if n not in failed)
+        return failed
+
+    def _stop(self) -> None:
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            assert worker.stdin is not None and worker.stdout is not None
+            try:
+                worker.stdin.close()
+            except OSError:
+                pass
+            worker.stdout.close()
+            worker.wait()
+
+    def close(self) -> None:
+        self._stop()
+        self._signal.Close()
 
 
 @dataclass

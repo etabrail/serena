@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Observable synchronization behavior with real files and recording language servers."""
 
+import mmap
 import os
 import struct
 import sys
@@ -47,12 +48,13 @@ def _workspace(
     strategy: str = "auto",
     ignored: tuple[str, ...] = (),
     factory: MagicMock | None = None,
+    language: LanguageServerId = LanguageServerId.PYTHON,
 ) -> Iterator[LanguageServerManager]:
     project = Project(
         project_root=str(root),
         project_config=ProjectConfig(
             project_name="sync",
-            language_servers=[LanguageServerId.PYTHON],
+            language_servers=[language],
             ls_file_system_sync_strategy=strategy,
             ignored_paths=list(ignored),
         ),
@@ -69,6 +71,81 @@ def _workspace(
 def _events(server: MagicMock | SolidLanguageServer) -> list[tuple[str, FileChangeType]]:
     notify = getattr(server.server.notify, "did_change_watched_files")
     return [(e["uri"], e["type"]) for call in notify.call_args_list for e in call.args[0]["changes"]]
+
+
+def _matlab_server(root: Path) -> MagicMock:
+    journal = NtfsJournal.open(root)
+    if journal is None:
+        pytest.skip("Needs a readable NTFS journal")
+    journal.close()
+    server = _server()
+    server.ls_id = LanguageServerId.MATLAB
+    server.get_source_fn_matcher.return_value = LanguageServerId.MATLAB.get_source_fn_matcher()
+    return server
+
+
+@pytest.mark.parametrize("case", ["initial", "existing_link", "reset", "acknowledged", "reader"])
+def test_mapped_matlab_writes_are_visible_immediately(tmp_path: Path, case: str) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "caller.m"
+    source.write_bytes(b"a=0;")
+    alias = source
+    if case == "existing_link":
+        alias = tmp_path / "external.m"
+        alias.hardlink_to(source)
+    server = _matlab_server(root)
+    with ExitStack() as stack:
+        if case == "reader":
+            reader = stack.enter_context(source.open("rb"))
+        manager = stack.enter_context(_workspace(root, server, language=server.ls_id))
+        if case == "reader":
+            reader.close()
+            manager.sync_file_system_changes()
+        if case == "acknowledged":
+            source.write_bytes(b"a=1;")
+            manager.send_project_file_events([LanguageServerFileChangeEvent(source.name, FileChangeType.Changed)])
+            assert manager.sync_file_system_changes() == 0
+        with alias.open("r+b") as writer:
+            mapping = mmap.mmap(writer.fileno(), 0)
+        with mapping:
+            for content in (b"a=2;", b"a=3;", b"a=2;"):
+                mapping[:] = content
+                if case == "reset":
+                    manager.reset_file_change_baseline()
+                assert source.read_bytes() == content
+                assert manager.sync_file_system_changes() == 1
+                assert _events(server)[-1] == (source.as_uri(), FileChangeType.Changed)
+
+            # an intermediate server read can see different bytes even if both polls see the same value
+            mapping[:] = b"a=4;"
+            assert source.read_bytes() == b"a=4;"
+            mapping[:] = b"a=2;"
+            assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 0
+
+
+def test_matlab_editors_can_replace_and_move_guarded_trees(tmp_path: Path) -> None:
+    from serena.ntfs import win32file
+
+    folder = tmp_path / "pkg"
+    folder.mkdir()
+    source = folder / "caller.m"
+    source.write_bytes(b"a=0;")
+    server = _matlab_server(tmp_path)
+    with _workspace(tmp_path, server, language=server.ls_id) as manager:
+        stage = tmp_path / "save.tmp"
+        stage.write_bytes(b"a=1;")
+        win32file.ReplaceFile(str(stage), str(source), None, 0)
+        assert manager.sync_file_system_changes() == 1
+        assert source.read_bytes() == b"a=1;"
+        renamed = folder.rename(tmp_path / "moved")
+        assert manager.sync_file_system_changes() == 2
+        (renamed / source.name).unlink()
+        renamed.rmdir()
+        assert manager.sync_file_system_changes() == 1
+        assert _events(server)[-1] == ((renamed / source.name).as_uri(), FileChangeType.Deleted)
 
 
 def test_open_across_discovery_and_reset(tmp_path: Path) -> None:

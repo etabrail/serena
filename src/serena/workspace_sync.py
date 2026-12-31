@@ -16,10 +16,11 @@ from serena.ls_manager import (
     _TrackedSourceFile,
 )
 from serena.lsp.lsp_backend import configured_language_servers_context
-from serena.ntfs import NtfsJournal
+from serena.ntfs import NtfsJournal, NtfsSourceGuards
 from serena.util.file_system import is_symlink_or_junction
 from serena.workspace_read import WorkspaceRead, WorkspaceReadCache
 from solidlsp import SolidLanguageServer
+from solidlsp.ls_config import LanguageServerId
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
 
@@ -77,6 +78,14 @@ class _Volume:
     references: dict[int, set[_Entry]] = field(default_factory=lambda: defaultdict(set))
     boundaries: set[_Entry] = field(default_factory=set)
     acknowledged: dict[str, int] = field(default_factory=dict)
+    guards: NtfsSourceGuards | None = None
+    observations: set[_Entry] = field(default_factory=set)
+
+    def close(self) -> None:
+        if self.guards is not None:
+            self.guards.close()
+        if self.journal is not None:
+            self.journal.close()
 
 
 class _HeldContents:
@@ -147,6 +156,9 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._creations: dict[_Entry, int] = {}
         self._check: set[_Entry] = set()
         self._match_shebang = False
+        self._matlab = False
+        self._namespace_changed = False
+        self._unguarded: set[str] = set()
         self._missing: set[tuple[_Entry | None, Path]] = set()
         self._blocked: set[Path] = set()
         self._initialized = False
@@ -161,12 +173,12 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._dirty.clear()
         self._writes.clear()
         self._held.clear()
+        self._unguarded.clear()
         self._initialized = False
 
     def _release_index(self) -> None:
         for volume in self._volumes.values():
-            if volume.journal is not None:
-                volume.journal.close()
+            volume.close()
         self._volumes.clear()
         self._clear_entries()
 
@@ -275,7 +287,11 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         previous = self._baseline.get(key)
         signature = (info.st_mtime_ns, info.st_size)
         observed_write = previous is not None and previous.identity == (entry.device, entry.number) and previous.stat_sig != signature
-        if volume.journal is not None:
+        if self._matlab and eligible and volume.journal is not None and path.suffix.lower() in (".m", ".p"):
+            if volume.guards is None:
+                volume.guards = NtfsSourceGuards()
+            volume.observations.add(entry)
+        elif volume.journal is not None:
             held = not volume.journal.is_unshared(resolved)
             if held:
                 self.work.uncertain += 1
@@ -327,8 +343,11 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         volume = self._volumes[NtfsJournal.volume_key(entry.resolved, entry.device)]
         volume.boundaries.discard(entry)
         volume.references[entry.number].remove(entry)
+        volume.observations.discard(entry)
         if not volume.references[entry.number]:
             del volume.references[entry.number]
+            if volume.guards is not None:
+                volume.guards.retire(entry.number)
         self._paths[entry.path].remove(entry)
         if not self._paths[entry.path]:
             del self._paths[entry.path]
@@ -410,6 +429,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
 
     def _read_changes(self) -> tuple[set[_Entry], set[_Entry], set[_Entry]]:
         self._creations.clear()
+        self._namespace_changed = False
         # Freeze each volume interval against the identities in the previous index.
         check = self._check.copy()
         self.work.rechecks = len(check)
@@ -420,7 +440,14 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 scans.update(volume.boundaries)
                 self.work.recovery = "unsupported storage"
                 continue
+            if volume.guards is not None:
+                for number in volume.guards.drain():
+                    for source in volume.references.get(number, ()):
+                        check.add(source)
+                        if source.tracking_key is not None:
+                            self._writes.add(source.tracking_key)
             changes = volume.journal.read(volume.references.keys())
+            self._namespace_changed |= bool(changes.directories or changes.recovery)
             acknowledged, volume.acknowledged = volume.acknowledged, {}
             self.work.records += changes.records
             self.work.journal_bytes += changes.distance
@@ -477,8 +504,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
     def _close_unused_volumes(self) -> None:
         for device, volume in tuple(self._volumes.items()):
             if not volume.references:
-                if volume.journal is not None:
-                    volume.journal.close()
+                volume.close()
                 del self._volumes[device]
 
     def _seed(self, roots: dict[Path, _Root], servers: Sequence[SolidLanguageServer]) -> None:
@@ -490,7 +516,11 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             else:
                 volume.references.clear()
                 volume.boundaries.clear()
+                volume.observations.clear()
+                if volume.guards is not None:
+                    volume.guards.reset()
         self._clear_entries()
+        self._matlab = any(server.ls_id == LanguageServerId.MATLAB for server in servers)
         self._match_shebang = any(s.get_source_fn_matcher().shebang_interpreters for s in servers if hasattr(s, "get_source_fn_matcher"))
         self._dirty.update(self._baseline)
         self._roots = roots
@@ -499,9 +529,39 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             self.work.scans += 1
             self._add(root, None, root.path)
 
+    def _observe_guarded_sources(self) -> None:
+        """Install coverage before sampling the baseline or delivering changes."""
+        for volume in self._volumes.values():
+            if volume.guards is None:
+                continue
+            failed = volume.guards.reconcile({e.number: e.resolved for e in volume.observations})
+            for entry in volume.observations:
+                key = entry.tracking_key
+                assert key is not None and entry.source is not None
+
+                # a server can read an intermediate version even if the writer restores the original bytes
+                if key in self._unguarded:
+                    self._writes.add(key)
+                if entry.number not in failed:
+                    try:
+                        info = entry.resolved.stat()
+                    except OSError:
+                        pass
+                    else:
+                        if (info.st_dev, info.st_ino) == entry.source.identity:
+                            entry.source = replace(entry.source, stat_sig=(info.st_mtime_ns, info.st_size))
+                            self._unguarded.discard(key)
+                            continue
+                self.work.uncertain += 1
+                self._check.add(entry)
+                self._unguarded.add(key)
+                self._writes.add(key)
+            volume.observations.clear()
+
     def _commit(
         self, servers: Sequence[SolidLanguageServer], *, acknowledge: bool = False
     ) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
+        self._observe_guarded_sources()
         events: list[tuple[_TrackedSourceFile, FileChangeType]] = []
         aliases: dict[Path, _TrackedSourceFile] = {}
         updates: dict[str, _TrackedSourceFile | None] = {}
@@ -534,12 +594,13 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             if current is None:
                 self._baseline.pop(key, None)
                 self._held.forget(key)
+                self._unguarded.discard(key)
             else:
                 self._baseline[key] = current
             self._dirty.remove(key)
         # publish after delivery has been queued, even when another consumer initiated the poll
         session = self._read_session(servers)
-        revision = self._reads.publish(session, bool(updates) or acknowledge)
+        revision = self._reads.publish(session, bool(updates) or acknowledge or self._namespace_changed)
         read = WorkspaceRead.current(self._project)
         if read is not None and session is not None and not acknowledge:
             read.bind(servers[0], session, self._reads, revision)
@@ -565,6 +626,8 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         root = next(iter(self._check))
         volume = next(iter(self._volumes.values()))
         if root.parent is not None or str(root.path) != str(root.resolved) or volume.journal is None or len(volume.boundaries) != 1:
+            return None
+        if volume.guards is not None and not volume.guards.unchanged():
             return None
         server = servers[0]
         if isinstance(server, SolidLanguageServer) and list(server.file_event_recipients()) == [server]:
@@ -603,6 +666,13 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         if not self._initialized:
             return
         pending, self._dirty = self._dirty, set()
+        for volume in self._volumes.values():
+            if volume.guards is not None:
+                for number in volume.guards.drain():
+                    for entry in volume.references.get(number, ()):
+                        if entry.tracking_key is not None:
+                            self._writes.add(entry.tracking_key)
+                            self._check.add(entry)
         boundaries = {dev: v.journal.boundary() for dev, v in self._volumes.items() if v.journal}
         acknowledged: set[str] = set()
         case_cache: dict[str, set[str]] = {}
