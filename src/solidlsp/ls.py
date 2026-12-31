@@ -1694,6 +1694,9 @@ class SolidLanguageServer(ABC):
         """Identity of a session that supplies authoritative revisions for closed files."""
         return None
 
+    def notify_workspace_namespace_changed(self) -> None:
+        """Invalidate resolution that can depend on untracked directory entries."""
+
     def queries_closed_file(self, path: Path) -> bool:
         """Whether a file overview checks the closed file on disk after watched-file delivery."""
         return False

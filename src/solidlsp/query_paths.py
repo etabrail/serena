@@ -4,13 +4,49 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from solidlsp.ls import SolidLanguageServer
 
 _active: ContextVar["QueryPaths | None"] = ContextVar("query_paths", default=None)
+
+
+@dataclass(frozen=True)
+class ReadLease:
+    """A server-owned, never-reset revocation event and its issuing process."""
+
+    epoch: object
+    policy: object
+    event: Any
+    process: Any
+    matlab: Any
+    inputs: tuple[str, ...] | None
+
+    @classmethod
+    def open(cls, server: "SolidLanguageServer", epoch: object, grant: dict[str, Any]) -> "ReadLease | None":
+        events = import_module("win32event")
+        api = import_module("win32api")
+        try:
+            event = events.OpenEvent(0x100000, False, grant["event"])
+            process = api.OpenProcess(0x100000, False, grant["pid"])
+            matlab = api.OpenProcess(0x100000, False, grant["matlabPid"])
+        except api.error:
+            # revocation can race receipt of the answer
+            return None
+        return cls(epoch, server.get_ignore_spec(), event, process, matlab, tuple(grant["inputs"]) if "inputs" in grant else None)
+
+    def valid(self, server: "SolidLanguageServer") -> bool:
+        events = import_module("win32event")
+        return (
+            server.server.write_epoch is self.epoch
+            and server.get_ignore_spec() is self.policy
+            and server.server.is_running()
+            and events.WaitForMultipleObjects((self.event, self.process, self.matlab), False, 0) == events.WAIT_TIMEOUT
+        )
 
 
 class QueryPaths:
@@ -20,13 +56,15 @@ class QueryPaths:
         self._server = server
         self._paths = {str(root): root}
         self.ignored: dict[str, bool] = {}
+        self.lease: ReadLease | None = None
 
     @staticmethod
     @contextmanager
-    def prepare(server: "SolidLanguageServer", root: Path) -> Iterator[None]:
-        token = _active.set(QueryPaths(server, root))
+    def prepare(server: "SolidLanguageServer", root: Path) -> Iterator["QueryPaths"]:
+        paths = QueryPaths(server, root)
+        token = _active.set(paths)
         try:
-            yield
+            yield paths
         finally:
             _active.reset(token)
 
@@ -45,7 +83,17 @@ class QueryPaths:
         return state._paths[path]
 
     @classmethod
-    def sent(cls, server: "SolidLanguageServer") -> None:
-        """Require new path and policy checks for all response evidence."""
-        if cls.current(server) is not None:
-            _active.set(None)
+    def send(cls, server: "SolidLanguageServer", method: str, params: dict[str, Any]) -> Any:
+        """End preparation before response admission. Ask for revocation evidence only on eligible reads."""
+        paths = cls.current(server)
+        if paths is None:
+            return server.server.send_request(method, params)
+        _active.set(None)
+        transport = server.server
+        if method not in transport.read_lease_methods:
+            return transport.send_request(method, params)
+        epoch = transport.write_epoch
+        response = transport.send_request(method, {**params, "readLease": True})
+        if isinstance(response, dict) and "readLease" in response:
+            paths.lease = ReadLease.open(server, epoch, response.pop("readLease"))
+        return response

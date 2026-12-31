@@ -70,8 +70,10 @@ class GetSymbolsOverviewTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :return: a JSON object containing symbols grouped by kind in a compact format.
         """
         with WorkspaceRead.request(self.project, relative_path, overview=True) as read:
+            if (cached := read.prepare(depth, max_answer_chars, self.agent.serena_config.default_max_tool_answer_chars)) is not None:
+                return cached
             result = self._api().get_symbols_overview(relative_path, depth=depth, max_answer_chars=max_answer_chars)
-            return read.render(result, relative_path, depth, max_answer_chars, self.agent.serena_config.default_max_tool_answer_chars)
+            return read.render(result)
 
 
 class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
@@ -203,6 +205,17 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :return: a list of JSON objects with the symbols referencing the requested symbol (plus completeness evidence when incomplete)
         """
         with WorkspaceRead.request(self.project, relative_path, overview=False) as read:
+            if (
+                cached := read.prepare(
+                    name_path,
+                    tuple(include_kinds),
+                    tuple(exclude_kinds),
+                    max_answer_chars,
+                    require_complete,
+                    self.agent.serena_config.default_max_tool_answer_chars,
+                )
+            ) is not None:
+                return cached
             result = self._api().find_referencing_symbols(
                 name_path,
                 relative_path,
@@ -211,16 +224,7 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 max_answer_chars=max_answer_chars,
                 require_complete=require_complete,
             )
-            return read.render(
-                result,
-                relative_path,
-                name_path,
-                tuple(include_kinds),
-                tuple(exclude_kinds),
-                max_answer_chars,
-                require_complete,
-                self.agent.serena_config.default_max_tool_answer_chars,
-            )
+            return read.render(result)
 
 
 class FindImplementationsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):

@@ -120,9 +120,8 @@ class MatlabSymbolQuery:
             params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
 
         # keep transport errors separate from the server's indexing evidence
-        QueryPaths.sent(self._ls)
         try:
-            response = self._ls.server.send_request(self._METHOD, params)
+            response = QueryPaths.send(self._ls, self._METHOD, params)
         except SolidLSPException as exc:
             if isinstance(exc.cause, LSPError) and exc.cause.code == LSPErrorCodes.ContentModified:
                 return self._empty(SymbolQueryCoverage(limitations=("content_modified",)))

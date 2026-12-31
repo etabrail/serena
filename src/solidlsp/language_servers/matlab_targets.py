@@ -151,9 +151,8 @@ class MatlabTargets:
     def request(self, method: str, target: BoundSymbolTarget | ScriptTarget, **options: object) -> object:
         """Send a selection request and translate structured selection failures."""
         params = {"target": self.encode_bound_target(target), **options}
-        QueryPaths.sent(self._ls)
         try:
-            return self._ls.server.send_request(method, params)
+            return QueryPaths.send(self._ls, method, params)
         except SolidLSPException as exc:
             self._raise_if_target_selection_error(exc, method=method)
             raise

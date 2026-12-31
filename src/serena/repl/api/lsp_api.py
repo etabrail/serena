@@ -2085,8 +2085,7 @@ class LspApi(FacadeApi):
             Default (-1) results in a language specific choice: 1 for java, kotlin, and matlab and 0 for other languages
         :return: the top-level symbols of the file
         """
-        self._get_project().validate_relative_path(relative_path)
-        self._get_project().ls_sync_file_system_changes()
+        WorkspaceRead.synchronize(self._get_project(), relative_path)
 
         if depth == -1:
             depth = 1 if relative_path.endswith((".java", ".kt", ".m", ".M")) else 0
@@ -2285,10 +2284,7 @@ class LspApi(FacadeApi):
         :param exclude_kinds: optional list of LSP symbol kinds (integers, i.e. values of `SymbolKind`) to exclude from confirmed results.
         :return: the references to the symbol together with completeness metadata
         """
-        self._get_project().validate_relative_path(relative_path)
-
-        # Synchronize external filesystem edits before querying cross-file references.
-        self._get_project().ls_sync_file_system_changes()
+        WorkspaceRead.synchronize(self._get_project(), relative_path)
 
         symbol_retriever = self._create_symbol_retriever()
         ref_result = symbol_retriever.find_referencing_symbols_with_status(

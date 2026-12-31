@@ -152,7 +152,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._dirty: set[str] = set()
         self._writes: set[str] = set()
         self._held = _HeldContents()
-        self._reads = WorkspaceReadCache()
+        self._reads = WorkspaceReadCache(Path(project.project_root))
         self._creations: dict[_Entry, int] = {}
         self._check: set[_Entry] = set()
         self._match_shebang = False
@@ -588,6 +588,10 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 events.extend(diff)
             updates[key] = current
 
+        # ordinary source notifications already advance the resolver revision
+        if self._matlab and self._namespace_changed and not acknowledge and not events:
+            for server in servers:
+                server.notify_workspace_namespace_changed()
         self._notifier.record_changes(events, servers, aliases)
         for key, current in updates.items():
             self._writes.discard(key)

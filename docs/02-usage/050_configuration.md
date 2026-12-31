@@ -85,6 +85,17 @@ subfolder or additional root is denied, incremental synchronization logs a warni
 known entries. Serena continues to check accessible files and retries the blocked path on the next
 operation. If the project root itself is inaccessible, Serena reports the error and retries the scan.
 
+For MATLAB on local NTFS, `auto` runs a small Python helper per journal volume. The helper holds one
+filter oplock per tracked MATLAB source stream. This lets Serena detect changes made through a writable
+memory mapping before Windows reports a write in the journal. Hard links share a guard. If the helper
+cannot guard a source, Serena checks that source on each poll. Choose `full` to avoid these open handles.
+
+In a trusted project with one root and no open buffers, the MATLAB server can authorize local reuse
+of a complete symbol overview or reference search. Serena still checks for changes at the start of
+every tool call. A change to the workspace, session, analysis state or tool arguments requires a live
+request. This optimization requires a Windows x64 server with Node FFI available. Other configurations
+continue to use live requests.
+
 (agent-interfaces)=
 #### Agent Interfaces
 

@@ -364,7 +364,7 @@ def _location_tuples(locations: list[dict]) -> set[tuple[str, int, int, int, int
     }
 
 
-def _create_matlab_refs_project(repo_root: Path) -> Project:
+def _create_matlab_refs_project(repo_root: Path, *, additional: bool = True) -> Project:
     serena_dir = repo_root / ".serena"
     serena_dir.mkdir(exist_ok=True)
     (serena_dir / "project.yml").write_text(
@@ -372,9 +372,7 @@ def _create_matlab_refs_project(repo_root: Path) -> Project:
         "language_servers:\n"
         "  - matlab\n"
         "ls_workspace_folders:\n"
-        '  - "."\n'
-        "ls_additional_workspace_folders:\n"
-        '  - "src"\n',
+        '  - "."\n' + ('ls_additional_workspace_folders:\n  - "src"\n' if additional else ""),
         encoding="utf-8",
     )
     config = create_default_serena_config()
@@ -388,6 +386,63 @@ def _create_matlab_refs_project(repo_root: Path) -> Project:
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabCrossFileReferencesAndDiagnostics:
     """Isolated clean live MATLAB R2026b acceptance tests for cross-file references and symbol diagnostics."""
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows mapped-file synchronization")
+    def test_repeated_tool_queries_follow_closed_and_unsaved_edits(self, tmp_path: Path) -> None:
+        """A source omitted from a complete answer can become a caller without a journal write."""
+        import mmap
+
+        from serena.ntfs import NtfsJournal
+        from serena.tools import FindReferencingSymbolsTool, GetSymbolsOverviewTool
+
+        journal = NtfsJournal.open(tmp_path)
+        if journal is None:
+            pytest.skip("Needs a readable NTFS journal")
+        journal.close()
+        root = tmp_path / "project"
+        root.mkdir()
+        (root / "probeTwice.m").write_text("function y = probeTwice(x)\ny = 2*x;\nend\n")
+        source = root / "sample.m"
+        caller = b"function y = sample(x)\n    y = probeTwice(x);\nend\n"
+        other = caller.replace(b"probeTwice(x)", b"x + 123456789")
+        source.write_bytes(other)
+        project = _create_matlab_refs_project(root, additional=False)
+        manager = project.get_language_server_manager_or_raise()
+        agent = MagicMock(serena_config=project.serena_config)
+        agent.get_active_project_or_raise.return_value = project
+        agent.get_language_backend.return_value = project.language_backend
+        refs = FindReferencingSymbolsTool(agent)
+        overview = GetSymbolsOverviewTool(agent)
+
+        def has_caller() -> bool:
+            return source.name in refs.apply("probeTwice", "probeTwice.m", require_complete=True)
+
+        try:
+            ls = manager.get_language_server(source.name)
+            assert not has_caller()
+            assert not has_caller()
+            with source.open("r+b") as writer:
+                mapping = mmap.mmap(writer.fileno(), 0)
+            with mapping:
+                for content in (caller, other, caller):
+                    mapping[:] = content
+                    assert has_caller() == (content == caller)
+            assert has_caller()
+            assert has_caller()
+            with ls.open_file(source.name):
+                ls.set_file_buffer_contents(source.name, other.decode())
+                assert not has_caller()
+                ls.set_file_buffer_contents(source.name, caller.decode())
+            assert has_caller()
+            original = overview.apply(source.name, depth=2)
+            assert overview.apply(source.name, depth=2) == original
+            saved = source.stat()
+            source.write_bytes(caller.replace(b"sample", b"edited"))
+            os.utime(source, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+            manager.sync_file_system_changes()
+            assert "edited" in overview.apply(source.name, depth=2)
+        finally:
+            manager.shutdown()
 
     def test_synchronized_tool_answers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Observe edits after a different poll consumes them and after a delayed response."""

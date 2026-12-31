@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import pathlib
 from typing import Any
 from unittest.mock import Mock
@@ -4025,7 +4026,11 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
     # 5. v45 through v55 peers are rejected in both directions; only exact v56 is accepted.
     assert MATLAB_ANALYSIS_PROTOCOL_VERSION == 56
     client_caps = object.__new__(MatlabLanguageServer)._create_base_initialize_params()["capabilities"]
-    assert client_caps["experimental"] == {"matlabAnalysisProtocol": {"version": 56}, "matlabReferenceRuns": True}
+    assert client_caps["experimental"] == {
+        "matlabAnalysisProtocol": {"version": 56},
+        "matlabReferenceRuns": True,
+        "matlabReadLeases": os.name == "nt",
+    }
     for retired_version in (45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55):
         with pytest.raises(SolidLSPException, match="expected exact version 56"):
             MatlabLanguageServer._MatlabAnalysisProtocolSession.from_initialize_response(

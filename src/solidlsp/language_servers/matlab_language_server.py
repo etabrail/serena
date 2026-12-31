@@ -138,10 +138,15 @@ class MatlabLanguageServer(SolidLanguageServer):
         version: int
         index_workspace: bool
         reference_runs: bool = False
+        read_leases: bool = False
 
         @classmethod
         def client_experimental_capabilities(cls) -> dict[str, dict[str, int] | bool]:
-            return {cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION}, "matlabReferenceRuns": True}
+            return {
+                cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION},
+                "matlabReferenceRuns": True,
+                "matlabReadLeases": os.name == "nt",
+            }
 
         @classmethod
         def from_initialize_response(
@@ -220,6 +225,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 version=MATLAB_ANALYSIS_PROTOCOL_VERSION,
                 index_workspace=index_workspace,
                 reference_runs=experimental.get("matlabReferenceRuns") is True,
+                read_leases=os.name == "nt" and experimental.get("matlabReadLeases") is True,
             )
 
     @staticmethod
@@ -869,6 +875,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                 return None
             return self._protocol_session
 
+    def notify_workspace_namespace_changed(self) -> None:
+        if self.server_started and self.server.read_lease_methods:
+            self.server.send_notification("matlab/workspaceNamespaceChanged", {})
+
     def queries_closed_file(self, path: pathlib.Path) -> bool:
         # logical class overviews can require a workspace-wide analysis
         return path.suffix.lower() == ".m" and not any(part.startswith("@") for part in path.parts[:-1])
@@ -1340,6 +1350,9 @@ class MatlabLanguageServer(SolidLanguageServer):
                 index_workspace=index_workspace,
             )
             self._protocol_session = session
+            self.server.read_lease_methods = (
+                frozenset(("matlab/querySymbols", "matlab/referencesWithStatus")) if session.read_leases else frozenset()
+            )
             log.info(
                 "MATLAB negotiated %s",
                 json.dumps(

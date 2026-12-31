@@ -285,6 +285,8 @@ class LanguageServerInterface(ABC):
         """
         maps request ids to Request objects that store the results or errors of the requests
         """
+        self.read_lease_methods: frozenset[str] = frozenset()
+        self.write_epoch = object()
         self.on_request_handlers: dict[str, Callable[[Any], Any]] = {}
         self.on_notification_handlers: dict[str, Callable[[Any], None]] = {}
         """
@@ -1012,6 +1014,9 @@ class StdioLanguageServer(LanguageServerInterface):
         # Use lock to prevent concurrent writes to stdin that cause buffer corruption
         with self._stdin_lock:
             try:
+                # fence changes still in the pipe before a local read can use an older answer
+                if self.read_lease_methods and payload.get("method") not in self.read_lease_methods:
+                    self.write_epoch = object()
                 stdin.writelines(msg)
                 stdin.flush()
             except (BrokenPipeError, ConnectionResetError, OSError, ValueError) as e:
