@@ -96,6 +96,12 @@ every tool call. A change to the workspace, session, analysis state or tool argu
 request. This optimization requires a Windows x64 server with Node FFI available. Other configurations
 continue to use live requests.
 
+After an edit, a compatible MATLAB server can send only the changed reference groups and the
+current target. It still searches the workspace. Serena restores the verified groups in file order
+before it applies filters and output limits. A save can also keep a confirmed working-folder function
+binding if the public declaration and exact path still match. Competing files and folders invalidate
+that binding, even when a source save arrives in the same poll.
+
 (agent-interfaces)=
 #### Agent Interfaces
 

@@ -21,6 +21,7 @@ from solidlsp.navigation import (
     ReferenceOwnerIssue,
     ReferenceSymbolScope,
 )
+from solidlsp.query_paths import QueryPaths, ReferenceBase
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
 if TYPE_CHECKING:
@@ -90,6 +91,7 @@ class MatlabReferencesResponseDecoder:
         submitted_target: BoundSymbolTarget,
         include_body: bool,
         reference_runs: bool,
+        paths: QueryPaths | None = None,
     ) -> AuthoritativeReferencesResult:
         method = self.METHOD
         analysis = MatlabNavigationAnalysis.parse(response, method, self._ls)
@@ -137,20 +139,25 @@ class MatlabReferencesResponseDecoder:
 
         # admit diagnostic metadata separately from confirmed matches
         diagnostics = MatlabFileDiagnostics.admit(self._ls, analysis.failed_files, analysis.skipped_files)
-        paths = MatlabEvidencePaths(self._ls, snapshots=admission.snapshots, rejected=admission.rejected)
-        candidates = MatlabCandidateDiagnostics.admit(paths=paths, candidates=unresolved_candidates)
+        evidence = MatlabEvidencePaths(self._ls, snapshots=admission.snapshots, rejected=admission.rejected)
+        candidates = MatlabCandidateDiagnostics.admit(paths=evidence, candidates=unresolved_candidates)
 
         # compare only admitted blocks, in response order
         previous = self._previous
         retained: list[_BoundRun] = []
+        delta = paths.delta if paths is not None else None
+        groups: list[tuple[AuthoritativeReferenceOccurrence, ...]] = []
         for group in files.groups:
             snapshot = admission.snapshots.get(group.uri)
             if snapshot is None:
                 dropped_locations.extend(
                     DroppedReferenceLocation(uri="", reason=admission.rejected[group.uri]) for run in group.runs for _ in run.ranges
                 )
+                if delta is not None:
+                    groups.append(())
                 continue
 
+            start = len(occurrences_out)
             for run in group.runs:
                 owner = admission.entity(run.owner, include_body=include_body) if isinstance(run.owner, str) else None
                 if include_body or len(run.ranges) == 1 or len(retained) == self._MAX_RETAINED_RUNS:
@@ -164,8 +171,15 @@ class MatlabReferencesResponseDecoder:
                     block = _BoundRun(run, self._bind_run(run, snapshot, owner))
                 retained.append(block)
                 occurrences_out.extend(block.occurrences)
+            if delta is not None:
+                groups.append(tuple(occurrences_out[start:]))
 
         self._previous = retained
+        if delta is not None and paths is not None and "base" in delta:
+            assert paths.previous is not None
+            incoming = iter(groups)
+            groups = [next(incoming) if slot == -1 else paths.previous.groups[slot] for slot in delta["order"]]
+            occurrences_out = [occurrence for block_group in groups for occurrence in block_group]
         coverage = ReferenceCoverage(
             status="unsupported" if analysis.unsupported_reason is not None else "complete",
             symbol_scope=symbol_scope,
@@ -178,4 +192,10 @@ class MatlabReferencesResponseDecoder:
             unresolved_owners=tuple(occ for occ in occurrences_out if occ.owner is None),
             dropped_locations=tuple(dropped_locations),
         )
+        if delta is not None and paths is not None and coverage.status == "complete":
+            lease = paths.lease
+            if lease is not None and lease.inputs is not None:
+                paths.references = ReferenceBase(
+                    delta["cursor"], self._ls._require_protocol_session(), lease.policy, lease.inputs, tuple(groups)
+                )
         return AuthoritativeReferencesResult(target=target_entity, occurrences=tuple(occurrences_out), coverage=coverage)

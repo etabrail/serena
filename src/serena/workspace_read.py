@@ -5,14 +5,14 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
 from solidlsp.ls import SolidLanguageServer, SymbolQueryResult
 from solidlsp.navigation import AuthoritativeReferencesResult
-from solidlsp.query_paths import QueryPaths, ReadLease
+from solidlsp.query_paths import QueryPaths, ReadLease, ReferenceBase
 from solidlsp.symbol_source import DiskSourceEvidence, SymbolSourceSnapshot, VerifiedSourceView
 
 if TYPE_CHECKING:
@@ -37,6 +37,20 @@ class _Source:
     view: VerifiedSourceView
 
 
+@dataclass
+class ReferenceDisplay:
+    """Snippets and JSON members for complete, unfiltered file groups."""
+
+    contexts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    members: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _References:
+    base: ReferenceBase
+    display: ReferenceDisplay | None
+
+
 class WorkspaceReadCache:
     """Bounded views of tracked files and one complete rendering per operation.
 
@@ -50,6 +64,7 @@ class WorkspaceReadCache:
         self._lock = Lock()
         self._revision = 0
         self._session: object | None = None
+        self._references: _References | None = None
         self._answers: dict[type, _Answer] = {}
         self._views: OrderedDict[Path, _Source] = OrderedDict()
         self._tracked: set[Path] = set()
@@ -74,6 +89,7 @@ class WorkspaceReadCache:
 
     def reset(self) -> None:
         with self._lock:
+            self._references = None
             self._tracked.clear()
             self._direct.clear()
             self._views.clear()
@@ -84,11 +100,19 @@ class WorkspaceReadCache:
         with self._lock:
             if session is None or session is not self._session:
                 self._session = session
+                self._references = None
                 self._views.clear()
                 changed = True
             if changed:
                 self._advance()
             return self._revision
+
+    def references(self, session: object, policy: object) -> _References | None:
+        with self._lock:
+            prior = self._references
+            if prior is not None and prior.base.session is session and prior.base.policy is policy:
+                return prior
+            return None
 
     def source(
         self, revision: int, snapshot: SymbolSourceSnapshot, verified: VerifiedSourceView | None = None
@@ -139,6 +163,7 @@ class WorkspaceReadCache:
         result: "Representable",
         path: Path,
         lease: ReadLease | None,
+        references: _References | None,
     ) -> str:
         # a truncated answer can still describe a large catalog
         count = (
@@ -154,7 +179,13 @@ class WorkspaceReadCache:
             if lease and not self._covers(lease, path, response):
                 lease = None
             previous = self._answers.get(type(response))
-            if revision == self._revision and previous is not None and previous.arguments == arguments and previous.response == response:
+            if (
+                references is None
+                and revision == self._revision
+                and previous is not None
+                and previous.arguments == arguments
+                and previous.response == response
+            ):
                 self._answers[type(response)] = _Answer(arguments, response, previous.text, lease)
                 return previous.text
 
@@ -163,6 +194,12 @@ class WorkspaceReadCache:
         with self._lock:
             if revision == self._revision and len(text) <= 256 * 1024:
                 self._answers[type(response)] = _Answer(arguments, response, text, lease)
+                if (
+                    references is not None
+                    and lease is not None
+                    and (self._references is None or references.base.cursor > self._references.base.cursor)
+                ):
+                    self._references = references
         return text
 
 
@@ -175,6 +212,8 @@ class WorkspaceRead:
         self._relative = relative_path
         self._prepared = False
         self._paths: QueryPaths | None = None
+        self._previous: _References | None = None
+        self._display: ReferenceDisplay | None = None
         self._arguments: tuple[object, ...] = ()
         self.overview = overview
         self._cache: WorkspaceReadCache | None = None
@@ -206,6 +245,28 @@ class WorkspaceRead:
         self._cache = cache
         self._revision = revision
         self._paths = self._scope.enter_context(QueryPaths.prepare(server, Path(self.project.project_root)))
+        if not self.overview:
+            self._previous = cache.references(session, server.get_ignore_spec())
+            if self._previous is not None:
+                self._paths.previous = self._previous.base
+
+    def reference_display(self) -> ReferenceDisplay | None:
+        """Transfer only files the live analysis matched to the exact preceding group."""
+        base = self._paths.references if self._paths else None
+        if base is None or self._response is None:
+            return None
+        display = self._display = ReferenceDisplay()
+        previous = self._previous
+        if previous is not None and previous.display is not None:
+            prior = previous.display
+            retained = {id(group) for group in previous.base.groups}
+            for group in base.groups:
+                if group and id(group) in retained:
+                    path = group[0].relative_path
+                    if path in prior.members:
+                        display.contexts[path] = prior.contexts[path]
+                        display.members[path] = prior.members[path]
+        return display
 
     @classmethod
     def synchronize(cls, project: "Project", relative_path: str) -> None:
@@ -259,6 +320,8 @@ class WorkspaceRead:
         server = self._server
         if server is None or self._response is None or self._cache is None or not self._eligible(server):
             return result.represent()
+        base = self._paths.references if self._paths else None
+        references = _References(base, self._display) if base is not None else None
         return self._cache.render(
-            self._revision, self._response, self._arguments, result, self.path, self._paths.lease if self._paths else None
+            self._revision, self._response, self._arguments, result, self.path, self._paths.lease if self._paths else None, references
         )

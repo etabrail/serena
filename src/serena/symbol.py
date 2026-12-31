@@ -3090,6 +3090,10 @@ class SymbolDictGrouper(Generic[TSymbolDict], ABC):
                 return new_item
         return item
 
+    @property
+    def groups_by_file(self) -> bool:
+        return self._is_enabled and self._group_keys[:1] == ["relative_path"]
+
     def group(self, symbols: list[TSymbolDict]) -> GroupedSymbolDict | list:
         """
         :param symbols: the symbols to group

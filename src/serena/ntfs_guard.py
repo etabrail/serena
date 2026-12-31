@@ -55,6 +55,16 @@ class _GuardPort:
             if number in self._active:
                 return True
 
+        # An editor's reader can briefly outlive the save. Retry a denied guard once.
+        for _ in range(2):
+            try:
+                return self._arm(number, path)
+            except win32file.error as exc:
+                if exc.winerror != winerror.ERROR_OPLOCK_NOT_GRANTED:
+                    break
+        return False
+
+    def _arm(self, number: int, path: str) -> bool:
         # request attribute access only and allow other applications to rename or replace the file
         handle = None
         try:
@@ -75,13 +85,11 @@ class _GuardPort:
                     win32file.DeviceIoControl(handle, self._FILTER_OPLOCK, None, 0, operation)
                 except win32file.error as exc:
                     if exc.winerror != winerror.ERROR_IO_PENDING:
-                        return False
+                        raise
                 self._pending[key] = request
                 self._active[number] = request
                 handle = None
                 return operation.Internal == 259  # STATUS_PENDING
-        except win32file.error:
-            return False
         finally:
             if handle is not None:
                 handle.Close()

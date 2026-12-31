@@ -69,6 +69,7 @@ class _Entry:
     source: _TrackedSourceFile | None = None
     tracking_key: str | None = None
     children: dict[str, "_Entry"] = field(default_factory=dict)
+    matlab_names: dict[str, int] | None = None
     active: bool = True
 
 
@@ -158,6 +159,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._match_shebang = False
         self._matlab = False
         self._namespace_changed = False
+        self._matlab_paths_changed = False
         self._unguarded: set[str] = set()
         self._missing: set[tuple[_Entry | None, Path]] = set()
         self._blocked: set[Path] = set()
@@ -324,13 +326,20 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._blocked.add(path)
         self._missing.add((parent, path))
 
+    # MATLAB can resolve directories and non-source competitors that the source index omits.
+    _MATLAB_COMPETITORS = (".p", ".mexw64", ".mlx", ".slx", ".mdl", ".sfx", ".mlapp")
+
     def _walk(self, entry: _Entry) -> None:
         self.work.listings += 1
+        if self._matlab:
+            entry.matlab_names = {}
         # A partial enumeration must not turn unseen entries into deletions.
         with os.scandir(entry.path) as children:
             for child in children:
                 self.work.listed_names += 1
                 directory = None if is_symlink_or_junction(child) else child.is_dir(follow_symlinks=False)
+                if entry.matlab_names is not None and (directory is not False or child.name.lower().endswith(self._MATLAB_COMPETITORS)):
+                    entry.matlab_names[child.name] = child.inode()
                 self._add(entry.root, entry, entry.path / child.name, directory_hint=directory)
 
     def _remove(self, entry: _Entry) -> None:
@@ -402,6 +411,9 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 return False
         except (OSError, RuntimeError):
             return False
+        if folder.matlab_names is not None and (stat.S_ISDIR(info.st_mode) or child.name.lower().endswith(self._MATLAB_COMPETITORS)):
+            folder.matlab_names[child.name] = number
+            self._matlab_paths_changed = True
         self._add(folder.root, folder, child)
         return True
 
@@ -416,9 +428,19 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         try:
             names = NtfsJournal.children(folder.path)
         except OSError:
+            self._matlab_paths_changed = True
             self._replace(folder)
             return
         self.work.listed_names += len(names)
+        if folder.matlab_names is not None:
+            special = stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT
+            visible = {
+                name: number
+                for name, (number, attributes) in names.items()
+                if attributes & special or name.lower().endswith(self._MATLAB_COMPETITORS)
+            }
+            self._matlab_paths_changed |= visible != folder.matlab_names
+            folder.matlab_names = visible
         for name, child in list(folder.children.items()):
             if name not in names or (not child.link and names[name][0] != child.number):
                 self._remove(child)
@@ -430,6 +452,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
     def _read_changes(self) -> tuple[set[_Entry], set[_Entry], set[_Entry]]:
         self._creations.clear()
         self._namespace_changed = False
+        self._matlab_paths_changed = False
         # Freeze each volume interval against the identities in the previous index.
         check = self._check.copy()
         self.work.rechecks = len(check)
@@ -448,6 +471,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                             self._writes.add(source.tracking_key)
             changes = volume.journal.read(volume.references.keys())
             self._namespace_changed |= bool(changes.directories or changes.recovery)
+            self._matlab_paths_changed |= bool(changes.recovery)
             acknowledged, volume.acknowledged = volume.acknowledged, {}
             self.work.records += changes.records
             self.work.journal_bytes += changes.distance
@@ -588,8 +612,8 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 events.extend(diff)
             updates[key] = current
 
-        # ordinary source notifications already advance the resolver revision
-        if self._matlab and self._namespace_changed and not acknowledge and not events:
+        # invalidate competing names even when a source save shares this poll
+        if self._matlab and not acknowledge and (self._matlab_paths_changed or (self._namespace_changed and not events)):
             for server in servers:
                 server.notify_workspace_namespace_changed()
         self._notifier.record_changes(events, servers, aliases)

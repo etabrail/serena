@@ -84,6 +84,31 @@ def _matlab_server(root: Path) -> MagicMock:
     return server
 
 
+@pytest.mark.parametrize("competitor", ["callee.mexw64", "callee.p", "private/callee.m", "tools/@callee/callee.mexw64"])
+def test_matlab_same_poll_namespace_change(tmp_path: Path, competitor: str) -> None:
+    """Deliver path invalidation alongside a saved target, including competitors outside the source index."""
+    source = tmp_path / "callee.m"
+    source.write_text("function callee()\nend\n")
+    (tmp_path / "tools").mkdir()
+    server = _matlab_server(tmp_path)
+    with _workspace(tmp_path, server, language=server.ls_id) as manager:
+        other = tmp_path / competitor
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.touch()
+        source.write_text("function callee()\ndisp(1)\nend\n")
+        manager.sync_file_system_changes()
+        assert (source.as_uri(), FileChangeType.Changed) in _events(server)
+        server.notify_workspace_namespace_changed.assert_called()
+        server.notify_workspace_namespace_changed.reset_mock()
+        other.unlink()
+        source.write_text("function callee()\ndisp(2)\nend\n")
+        manager.sync_file_system_changes()
+        if other.suffix == ".m":
+            assert (other.as_uri(), FileChangeType.Deleted) in _events(server)
+        else:
+            server.notify_workspace_namespace_changed.assert_called()
+
+
 @pytest.mark.parametrize("case", ["initial", "existing_link", "reset", "acknowledged", "reader"])
 def test_mapped_matlab_writes_are_visible_immediately(tmp_path: Path, case: str) -> None:
     root = tmp_path / "project"

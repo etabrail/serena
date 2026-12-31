@@ -47,7 +47,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
-from serena.workspace_read import WorkspaceRead
+from serena.workspace_read import ReferenceDisplay, WorkspaceRead
 from solidlsp.field_analysis import (
     FieldPathCompletenessStatus,
     FieldPathUsagesResult,
@@ -421,9 +421,10 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
     MAX_REASON_CHARS = 240
     RANGE_CONVENTION = "0-based line and UTF-16 character offsets"
 
-    def __init__(self, agent: "SerenaAgent", max_answer_chars: int, grouper: SymbolDictGrouper):
+    def __init__(self, agent: "SerenaAgent", max_answer_chars: int, grouper: SymbolDictGrouper, display: ReferenceDisplay | None = None):
         super().__init__(agent, max_answer_chars)
         self._grouper = grouper
+        self._display = display
 
     @staticmethod
     def _truncate_text(text: str, max_chars: int) -> str:
@@ -652,16 +653,41 @@ class LspReferenceCollectionRenderer(Renderer[LspReferenceCollection]):
             return None
         return best_section
 
+    @staticmethod
+    def _reference_dict(ref: ReferenceInLanguageServerSymbol, context: str) -> dict[str, Any]:
+        item: dict[str, Any] = {**ref.symbol.to_dict(kind=True, relative_path=True, depth=0, body=False, body_location=True)}
+        item["content_around_reference"] = context
+        return item
+
+    def _render_files(self, obj: LspReferenceCollection, display: ReferenceDisplay) -> str:
+        # Group only fresh files. Keep file order from the complete, admitted response.
+        fresh = []
+        for ref, context in zip(obj.references, obj.contents_around_references_, strict=True):
+            if ref.get_relative_path() not in display.members:
+                fresh.append(self._reference_dict(ref, context))
+        grouped = self._grouper.group(fresh)
+        assert isinstance(grouped, dict)
+        for path, values in grouped.items():
+            display.members[path] = self._to_json({path: values})[1:-1]
+        return "{" + ", ".join(display.members[path] for path in display.contexts) + "}"
+
     def render(self, obj: LspReferenceCollection) -> str:
         budget = self._get_max_answer_chars()
         if budget <= 0:
             raise ValueError(f"max_answer_chars must be positive; got: max_answer_chars={budget}")
 
+        if self._display is not None and self._grouper.groups_by_file and not obj.completeness_warning:
+            text = self._render_files(obj, self._display)
+            if len(text) <= budget:
+                return text
+            # Shortening needs the complete set of summaries. Do not retain an oversized display.
+            self._display.members.clear()
+            self._display.contexts.clear()
+
         reference_dicts = []
         ref_summaries = []
         for ref, content_around_ref in zip(obj.references, obj.contents_around_references_, strict=True):
-            ref_dict = dict(ref.symbol.to_dict(kind=True, relative_path=True, depth=0, body=False, body_location=True))
-            ref_dict["content_around_reference"] = content_around_ref
+            ref_dict = self._reference_dict(ref, content_around_ref)
             reference_dicts.append(ref_dict)
             ref_summaries.append(
                 {
@@ -1986,7 +2012,9 @@ class LspApi(FacadeApi):
             lines.append(TextLine(line_number=number, line_content=content, match_type=match_type))
         return MatchedConsecutiveLines(lines=lines, source_file_path=relative_path).to_display_string()
 
-    def _retrieve_reference_contexts(self, references: Sequence[ReferenceInLanguageServerSymbol]) -> list[str]:
+    def _retrieve_reference_contexts(
+        self, references: Sequence[ReferenceInLanguageServerSymbol], display: ReferenceDisplay | None = None
+    ) -> list[str]:
         """Extract snippets in result order using one verified view per source snapshot."""
         project = self._get_project()
         contexts = [""] * len(references)
@@ -2007,7 +2035,16 @@ class LspApi(FacadeApi):
 
         # keep only the formatted snippets when moving to the next file
         read = WorkspaceRead.current(project)
+        retained = display.contexts if display else {}
+        if display is not None:
+            display.contexts = {}
         for snapshot, indices in by_snapshot.items():
+            if display is not None and snapshot.relative_path in retained:
+                snippets = retained[snapshot.relative_path]
+                display.contexts[snapshot.relative_path] = snippets
+                for index, snippet in zip(indices, snippets, strict=True):
+                    contexts[index] = snippet
+                continue
             lang_server = project.get_language_server_manager_or_raise().get_language_server(snapshot.relative_path)
             open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
             view = read.source(lang_server, snapshot) if read is not None and open_buf is None else None
@@ -2017,6 +2054,8 @@ class LspApi(FacadeApi):
                     read.source(lang_server, snapshot, view)
             for index in indices:
                 contexts[index] = self._format_reference_context(view, references[index].line, snapshot.relative_path)
+            if display is not None:
+                display.contexts[snapshot.relative_path] = tuple(contexts[index] for index in indices)
             del view
         return contexts
 
@@ -2298,8 +2337,10 @@ class LspApi(FacadeApi):
         if require_complete:
             IncompleteCoverageError.check("find_referencing_symbols", ref_result.coverage.status)
         references = ref_result.references
-        contents_around_references = self._retrieve_reference_contexts(references)
-        renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_)
+        read = WorkspaceRead.current(self._get_project())
+        display = read.reference_display() if read and not include_kinds and not exclude_kinds else None
+        contents_around_references = self._retrieve_reference_contexts(references, display)
+        renderer = LspReferenceCollectionRenderer(self._agent, max_answer_chars, self.references_grouper_, display)
         completeness_warning = self._format_navigation_completeness_warning(ref_result)
         return LspReferenceCollection(
             references,

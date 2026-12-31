@@ -139,6 +139,7 @@ class MatlabLanguageServer(SolidLanguageServer):
         index_workspace: bool
         reference_runs: bool = False
         read_leases: bool = False
+        reference_deltas: bool = False
 
         @classmethod
         def client_experimental_capabilities(cls) -> dict[str, dict[str, int] | bool]:
@@ -146,6 +147,7 @@ class MatlabLanguageServer(SolidLanguageServer):
                 cls.PROTOCOL_KEY: {"version": MATLAB_ANALYSIS_PROTOCOL_VERSION},
                 "matlabReferenceRuns": True,
                 "matlabReadLeases": os.name == "nt",
+                "matlabReferenceDeltas": os.name == "nt",
             }
 
         @classmethod
@@ -226,6 +228,10 @@ class MatlabLanguageServer(SolidLanguageServer):
                 index_workspace=index_workspace,
                 reference_runs=experimental.get("matlabReferenceRuns") is True,
                 read_leases=os.name == "nt" and experimental.get("matlabReadLeases") is True,
+                reference_deltas=os.name == "nt"
+                and experimental.get("matlabReadLeases") is True
+                and experimental.get("matlabReferenceRuns") is True
+                and experimental.get("matlabReferenceDeltas") is True,
             )
 
     @staticmethod

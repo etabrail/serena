@@ -24,6 +24,7 @@ from solidlsp.navigation import (
     NamedNavigationSelector,
     OutgoingTarget,
 )
+from solidlsp.query_paths import QueryPaths
 from solidlsp.symbol_source import SymbolSourceSnapshot, VerifiedSourceView
 
 if TYPE_CHECKING:
@@ -85,11 +86,13 @@ class MatlabAuthoritativeNavigation(AuthoritativeNavigation):
 
         if not isinstance(target, BoundSymbolTarget):
             raise TypeError(f"Expected a source-bound symbol target, got {type(target).__name__}.")
-        raw_response = self._targets.request(
-            self.METHOD_REFERENCES, target, includeDeclaration=include_declaration, includeImports=include_imports
-        )
+        paths = QueryPaths.current(self._ls) if session.reference_deltas and not include_body else None
+        options: dict[str, object] = {"includeDeclaration": include_declaration, "includeImports": include_imports}
+        if paths is not None and self.METHOD_REFERENCES in self._ls.server.read_lease_methods:
+            options["referenceCursor"] = paths.previous.cursor if paths.previous else 0
+        raw_response = self._targets.request(self.METHOD_REFERENCES, target, **options)
         return self._references.decode(
-            raw_response, submitted_target=target, include_body=include_body, reference_runs=session.reference_runs
+            raw_response, submitted_target=target, include_body=include_body, reference_runs=session.reference_runs, paths=paths
         )
 
     def resolve_implementations(

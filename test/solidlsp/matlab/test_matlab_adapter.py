@@ -693,6 +693,7 @@ def test_matlab_client_capabilities_declare_configuration_watchers_and_stale_ret
         "matlabAnalysisProtocol": {"version": 56},
         "matlabReferenceRuns": True,
         "matlabReadLeases": os.name == "nt",
+        "matlabReferenceDeltas": os.name == "nt",
     }
     assert general_caps == {
         "staleRequestSupport": {

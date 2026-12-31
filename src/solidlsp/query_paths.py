@@ -7,12 +7,31 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from solidlsp.ls import SolidLanguageServer
+    from solidlsp.navigation import AuthoritativeReferenceOccurrence
 
 _active: ContextVar["QueryPaths | None"] = ContextVar("query_paths", default=None)
+
+
+class ReferenceDelta(TypedDict):
+    cursor: int
+    base: NotRequired[int]
+    order: NotRequired[list[int]]
+    inputsUnchanged: NotRequired[bool]
+
+
+@dataclass(frozen=True)
+class ReferenceBase:
+    """Complete admitted groups from one server response, including the target file."""
+
+    cursor: int
+    session: object
+    policy: object
+    inputs: tuple[str, ...]
+    groups: tuple[tuple["AuthoritativeReferenceOccurrence", ...], ...]
 
 
 @dataclass(frozen=True)
@@ -57,6 +76,9 @@ class QueryPaths:
         self._paths = {str(root): root}
         self.ignored: dict[str, bool] = {}
         self.lease: ReadLease | None = None
+        self.previous: ReferenceBase | None = None
+        self.references: ReferenceBase | None = None
+        self.delta: ReferenceDelta | None = None
 
     @staticmethod
     @contextmanager
@@ -94,6 +116,21 @@ class QueryPaths:
             return transport.send_request(method, params)
         epoch = transport.write_epoch
         response = transport.send_request(method, {**params, "readLease": True})
+        if "referenceCursor" in params and isinstance(response, dict) and "referenceDelta" in response:
+            delta = response.pop("referenceDelta")
+            base = paths.previous
+            if "base" in delta and (
+                base is None
+                or base.cursor != delta["base"]
+                or server.workspace_read_session() is not base.session
+                or server.get_ignore_spec() is not base.policy
+            ):
+                # Repeat only the affected request. The server always sends all groups without a cursor.
+                return transport.send_request(method, {k: v for k, v in params.items() if k != "referenceCursor"})
+            if delta.get("inputsUnchanged") is True:
+                assert base is not None
+                response["readLease"]["inputs"] = base.inputs
+            paths.delta = delta
         if isinstance(response, dict) and "readLease" in response:
             paths.lease = ReadLease.open(server, epoch, response.pop("readLease"))
         return response

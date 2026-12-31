@@ -4030,6 +4030,7 @@ def test_matlab_v36_peer_and_flat_responses_fail_at_protocol_boundary(tmp_path: 
         "matlabAnalysisProtocol": {"version": 56},
         "matlabReferenceRuns": True,
         "matlabReadLeases": os.name == "nt",
+        "matlabReferenceDeltas": os.name == "nt",
     }
     for retired_version in (45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55):
         with pytest.raises(SolidLSPException, match="expected exact version 56"):

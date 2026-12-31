@@ -444,6 +444,86 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
         finally:
             manager.shutdown()
 
+    def test_reference_groups_after_edits(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep the current target, caller order and snippets across edits and overlapping reads."""
+        import json
+
+        from serena.tools import FindReferencingSymbolsTool
+
+        root = tmp_path / "project"
+        root.mkdir()
+        target = root / "scaleValue.m"
+        definition = "function y = scaleValue(x)\n    y = x;\nend\n"
+        target.write_text(definition)
+        first = root / "alpha.m"
+        last = root / "omega.m"
+        source = "function y = omega(x)\n    y = scaleValue(x) + 11;\nend\n"
+        last.write_text(source)
+        project = _create_matlab_refs_project(root, additional=False)
+        manager = project.get_language_server_manager_or_raise()
+        agent = MagicMock(serena_config=project.serena_config)
+        agent.get_active_project_or_raise.return_value = project
+        agent.get_language_backend.return_value = project.language_backend
+        refs = FindReferencingSymbolsTool(agent)
+
+        def callers(**options: Any) -> str:
+            return refs.apply("scaleValue", target.name, require_complete=True, **options)
+
+        try:
+            initial = callers()
+            assert list(json.loads(initial)) == [last.name]
+            first.write_text(source.replace("omega", "alpha").replace("11", "12"))
+            both = callers()
+            assert list(json.loads(both)) == [first.name, last.name]
+            assert "+ 12" in both and "+ 11" in both
+            assert json.loads(callers(exclude_kinds=[SymbolKind.Function])) == {}
+            short = callers(max_answer_chars=200)
+            assert len(short) <= 200 and "Reference counts per file" in short and first.name in short and last.name in short
+            assert callers() == both
+            first.unlink()
+            assert callers() == initial
+            assert json.loads(refs.apply("omega", last.name, require_complete=True)) == {}
+            assert callers() == initial
+
+            for directory, value in [(tmp_path, 21), (root, 22)]:
+                replacement = directory / "save.tmp"
+                replacement.write_text(definition.replace("y = x", "y = scaleValue(x-1)"))
+                replacement.replace(target)
+                last.write_text("\n" + source.replace("11", str(value)))
+                current = callers()
+                assert set(json.loads(current)) == {target.name, last.name}
+                assert "scaleValue(x-1)" in current and f"+ {value}" in current
+            target.write_text(definition)
+            assert list(json.loads(callers())) == [last.name]
+
+            # Revoke the earlier answer before its consumer can open the grant.
+            server = manager.get_language_server(last.name)
+            pending, resume = Event(), Event()
+            send = server.server.send_request
+
+            def delayed(method: str, *args: Any, **kwargs: Any) -> Any:
+                result = send(method, *args, **kwargs)
+                if method == "matlab/referencesWithStatus" and not pending.is_set():
+                    pending.set()
+                    assert resume.wait(30)
+                return result
+
+            with monkeypatch.context() as scope, ThreadPoolExecutor(max_workers=1) as pool:
+                scope.setattr(server.server, "send_request", delayed)
+                target.write_text("% saved\n" + definition)
+                old = pool.submit(callers)
+                try:
+                    assert pending.wait(30)
+                    first.write_text(source.replace("omega", "alpha").replace("11", "31"))
+                    latest = callers()
+                    assert "+ 31" in latest
+                finally:
+                    resume.set()
+                assert "+ 22" in old.result()
+                assert callers() == latest
+        finally:
+            manager.shutdown()
+
     def test_synchronized_tool_answers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Observe edits after a different poll consumes them and after a delayed response."""
         from serena.tools import FindReferencingSymbolsTool, GetSymbolsOverviewTool
