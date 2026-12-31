@@ -521,6 +521,19 @@ class TestMatlabCrossFileReferencesAndDiagnostics:
                     resume.set()
                 assert "+ 22" in old.result()
                 assert callers() == latest
+
+            # Alternate between disjoint sets of small callers, then edit an early member.
+            for i in range(130):
+                name = f"trial{i:03}"
+                callee = "scaleValue" if i < 65 else "omega"
+                (root / f"{name}.m").write_text(f"function y = {name}(x)\ny = {callee}(x);\nend\n")
+            original = callers(max_answer_chars=100000)
+            assert len(json.loads(original)) == 67
+            other = refs.apply("omega", last.name, require_complete=True, max_answer_chars=100000)
+            assert len(json.loads(other)) == 65
+            assert callers(max_answer_chars=100000) == original
+            (root / "trial000.m").write_text("function y = trial000(x)\ny = scaleValue(x) + 42;\nend\n")
+            assert "+ 42" in callers(max_answer_chars=100000)
         finally:
             manager.shutdown()
 

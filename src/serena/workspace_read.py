@@ -58,6 +58,11 @@ class WorkspaceReadCache:
     Only a server lease can authorize returning a rendering without live analysis.
     """
 
+    # Let small callers share the existing text budget across alternating searches.
+    _MAX_VIEW_CHARS = 64 * 1024
+    _MAX_TOTAL_CHARS = 128 * _MAX_VIEW_CHARS
+    _MAX_VIEWS = 512
+
     def __init__(self, root: Path) -> None:
         self._root = root
         self._direct: set[str] = set()
@@ -67,6 +72,7 @@ class WorkspaceReadCache:
         self._references: _References | None = None
         self._answers: dict[type, _Answer] = {}
         self._views: OrderedDict[Path, _Source] = OrderedDict()
+        self._view_chars = 0
         self._tracked: set[Path] = set()
 
     def track(self, path: Path) -> None:
@@ -80,8 +86,12 @@ class WorkspaceReadCache:
             self._tracked.discard(path)
             if path.parent == self._root:
                 self._direct.discard(path.name)
-            self._views.pop(path, None)
+            self._forget_view(path)
             self._advance()
+
+    def _forget_view(self, path: Path) -> None:
+        if previous := self._views.pop(path, None):
+            self._view_chars -= len(previous.view.analysis_text)
 
     def _advance(self) -> None:
         self._answers.clear()
@@ -93,6 +103,7 @@ class WorkspaceReadCache:
             self._tracked.clear()
             self._direct.clear()
             self._views.clear()
+            self._view_chars = 0
             self._advance()
 
     def publish(self, session: object | None, changed: bool) -> int:
@@ -102,6 +113,7 @@ class WorkspaceReadCache:
                 self._session = session
                 self._references = None
                 self._views.clear()
+                self._view_chars = 0
                 changed = True
             if changed:
                 self._advance()
@@ -121,10 +133,12 @@ class WorkspaceReadCache:
         with self._lock:
             if revision != self._revision or path not in self._tracked:
                 return None
-            if verified is not None and len(verified.analysis_text) <= 64 * 1024:
+            if verified is not None and len(verified.analysis_text) <= self._MAX_VIEW_CHARS:
+                self._forget_view(path)
                 self._views[path] = _Source(snapshot, verified)
-                if len(self._views) > 128:
-                    self._views.popitem(last=False)
+                self._view_chars += len(verified.analysis_text)
+                while len(self._views) > self._MAX_VIEWS or self._view_chars > self._MAX_TOTAL_CHARS:
+                    self._forget_view(next(iter(self._views)))
             source = self._views.get(path)
             if source is not None and source.snapshot == snapshot:
                 self._views.move_to_end(path)
