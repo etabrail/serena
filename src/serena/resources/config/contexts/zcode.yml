@@ -26,6 +26,7 @@ prompt: |
   - Glob (by name) -> Allowed for discovery only.
   - Grep (content) -> Allowed for discovery only; follow up reads or reference searches must be Serena.
   - Edit           -> FORBIDDEN. Use replace_symbol_body / insert_*_symbol / replace_content.
+                      To rename a symbol, use rename_symbol.
 
   Disallowed reasoning. Do NOT use any of the following to justify Read/Edit on a code file:
     - "I already know the path"

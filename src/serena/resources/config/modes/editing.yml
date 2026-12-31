@@ -7,7 +7,10 @@ prompt: |
   {% if 'rename_symbol' in available_tools or 'jet_brains_rename' in available_tools or 'safe_delete_symbol' in available_tools or 'jet_brains_safe_delete' in available_tools or 'jet_brains_move' in available_tools %}
   **Refactoring tools**
   For operations on existing symbols, prefer the dedicated refactoring tools over hand-edits.
-  {% if 'rename_symbol' in available_tools or 'jet_brains_rename' in available_tools %}Use `{{ tool_names['rename_symbol'] }}` to rename symbols.{% endif %}
+  {% if 'rename_symbol' in available_tools or 'jet_brains_rename' in available_tools %}To rename a symbol, ALWAYS call `{{ tool_names['rename_symbol'] }}` right away instead of collecting the references and replacing the name yourself:
+  it finds all references, whereas a text search neither tells apart symbols that share a name nor shows which of them a short name refers to in a file.
+  If it refuses because of particular places, update only these and call it again.
+  Use text replacements afterwards for mentions that remain, e.g. in comments.{% endif %}
   {% if 'safe_delete_symbol' in available_tools or 'jet_brains_safe_delete' in available_tools %}Use `{{ tool_names['safe_delete_symbol'] }}` to safely delete symbols.{% endif %}
   {% if 'jet_brains_move' in available_tools %}Use `{{ tool_names['jet_brains_move'] }}` to move symbols{% if 'jet_brains_inline_symbol' in available_tools %} and `{{ tool_names['jet_brains_inline_symbol'] }}` to inline them{% endif %}.{% endif %}
   These tools are reference-aware and update or check all usages atomically.

@@ -26,6 +26,7 @@ prompt: |
   - list_dir (by name) -> Allowed for discovery only.
   - grep (content)     -> Allowed for discovery only; follow up reads or reference searches must be Serena.
   - search_replace     -> FORBIDDEN. Use replace_symbol_body / insert_*_symbol / replace_content.
+                          To rename a symbol, use rename_symbol.
 
   Disallowed reasoning. Do NOT use any of the following to justify read_file/search_replace on a code file:
     - "I already know the path"

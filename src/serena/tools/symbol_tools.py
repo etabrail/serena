@@ -713,6 +713,10 @@ class RenameSymbolTool(Tool, ToolMarkerSymbolicEdit, LspApiMixin):
     ) -> str:
         """
         Renames the symbol with the given `name_path` to `new_name` throughout the entire codebase.
+        In one call, this updates the declaration and all references that resolve to the symbol, including
+        short names made available by an import. Other symbols with the same name are not affected.
+        If the file name has to match the symbol (e.g. for MATLAB functions), the file is renamed as well.
+        Mentions in comments may remain.
         Note: for languages with method overloading, like Java, name_path may have to include a method's
         signature to uniquely identify a method.
 

@@ -181,9 +181,11 @@ class ReplaceInFilesTool(EditingToolWithDiagnostics, EditApiMixin):
         r"""
         Replaces occurrences of a pattern across multiple files in ONE call.
 
-        This is the preferred tool for repeated small edits (renames, import swaps, annotation changes,
+        This is the preferred tool for repeated small text edits (import swaps, annotation changes,
         path prefixes) spanning several files or many places in one file: one call with a SHORT pattern
         replaces many single-file replacements with long disambiguating needles.
+        It matches text and does not know which symbol a name refers to. To rename a symbol (function,
+        class, method, variable), use the symbol rename tool instead.
 
         Recommended protocol whenever there is ANY risk of unintended replacements:
         1. Call with dry_run=True: every prospective change is returned as a minimal line diff with an
