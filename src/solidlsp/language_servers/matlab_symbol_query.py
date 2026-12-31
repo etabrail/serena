@@ -31,6 +31,7 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import DroppedLocationReason, DroppedReferenceLocation, SymbolQueryLimitation, SymbolQueryUnsupportedCode
+from solidlsp.query_paths import QueryPaths
 from solidlsp.symbol_source import SymbolSourceSnapshot
 
 if TYPE_CHECKING:
@@ -90,7 +91,7 @@ class MatlabSymbolQuery:
         @cache
         def normalize(folder: str) -> str:
             try:
-                return str(pathlib.Path(folder).resolve())
+                return str(QueryPaths.resolve(ls, folder))
             except OSError:
                 return os.path.normpath(folder)
 
@@ -119,6 +120,7 @@ class MatlabSymbolQuery:
             params["excludeKinds"] = [int(k) for k in query.exclude_kinds]
 
         # keep transport errors separate from the server's indexing evidence
+        QueryPaths.sent(self._ls)
         try:
             response = self._ls.server.send_request(self._METHOD, params)
         except SolidLSPException as exc:
@@ -236,7 +238,7 @@ class MatlabSymbolQuery:
 
         # Align scope_abs_path onto the matched folder's canonical resolved root so symlinked OS
         # ancestors (macOS /var -> /private/var) and Windows 8.3 short paths agree with self._all_folders.
-        resolved_matched_folder = str(pathlib.Path(matched_folder).resolve())
+        resolved_matched_folder = str(QueryPaths.resolve(ls, matched_folder))
         try:
             rel_in_folder = os.path.relpath(scope_abs_path, matched_folder)
         except ValueError:
@@ -257,7 +259,7 @@ class MatlabSymbolQuery:
         if query.scope_kind == "directory" and not os.path.isdir(scope_abs_path):
             raise ValueError(f"Expected directory path for directory-scoped symbol query, got: {query.scope_relative_path}")
 
-        ls.PathWorkspaceStatus.from_abs_resolved_path(pathlib.Path(scope_abs_path).resolve(), ls).check_within_workspace_or_raise()
+        ls.PathWorkspaceStatus.from_abs_resolved_path(QueryPaths.resolve(ls, scope_abs_path), ls).check_within_workspace_or_raise()
 
         rel_check = query.scope_relative_path
         if rel_check not in ("", "."):

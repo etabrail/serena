@@ -14,6 +14,7 @@ from serena.tools import (
 )
 from serena.tools.file_tools import EditApiMixin
 from serena.tools.tools_base import ToolMarkerOptional
+from serena.workspace_read import WorkspaceRead
 from solidlsp.field_analysis import StructShapeSiteMode
 
 if TYPE_CHECKING:
@@ -68,7 +69,9 @@ class GetSymbolsOverviewTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
             Don't adjust unless there is really no other way to get the content required for the task.
         :return: a JSON object containing symbols grouped by kind in a compact format.
         """
-        return self._api().get_symbols_overview(relative_path, depth=depth, max_answer_chars=max_answer_chars).represent()
+        with WorkspaceRead.request(self.project, relative_path, overview=True) as read:
+            result = self._api().get_symbols_overview(relative_path, depth=depth, max_answer_chars=max_answer_chars)
+            return read.render(result, relative_path, depth, max_answer_chars, self.agent.serena_config.default_max_tool_answer_chars)
 
 
 class FindSymbolTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
@@ -199,9 +202,8 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
         :param max_answer_chars: max result length; -1 for default
         :return: a list of JSON objects with the symbols referencing the requested symbol (plus completeness evidence when incomplete)
         """
-        return (
-            self._api()
-            .find_referencing_symbols(
+        with WorkspaceRead.request(self.project, relative_path, overview=False) as read:
+            result = self._api().find_referencing_symbols(
                 name_path,
                 relative_path,
                 include_kinds=include_kinds,
@@ -209,8 +211,16 @@ class FindReferencingSymbolsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):
                 max_answer_chars=max_answer_chars,
                 require_complete=require_complete,
             )
-            .represent()
-        )
+            return read.render(
+                result,
+                relative_path,
+                name_path,
+                tuple(include_kinds),
+                tuple(exclude_kinds),
+                max_answer_chars,
+                require_complete,
+                self.agent.serena_config.default_max_tool_answer_chars,
+            )
 
 
 class FindImplementationsTool(Tool, ToolMarkerSymbolicRead, LspApiMixin):

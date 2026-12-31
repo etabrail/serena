@@ -295,7 +295,8 @@ def worker(args):
                     with patch.object(NtfsJournal, "read", gap):
                         with path.open("ab") as writer:
                             writer.write(b"# gap\n")
-                        measure("recovery", 0, 1)
+                        # a lost interval can hide same-size saves on every tracked source
+                        measure("recovery", 0, args.files)
                     for i in range(2):
                         measure("recovered", i, 0)
                     with path.open("ab") as writer:

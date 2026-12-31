@@ -17,6 +17,7 @@ from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import LSPErrorCodes
 from solidlsp.lsp_protocol_handler.server import LSPError
 from solidlsp.navigation import BoundNameTarget, BoundPositionTarget, BoundSymbolTarget, ScriptTarget
+from solidlsp.query_paths import QueryPaths
 from solidlsp.symbol_source import OpenSourceEvidence, SymbolSourceSnapshot, SymbolSourceVerifier, VerifiedSourceView
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ class MatlabTargets:
         # match configured folders before traversing the selected path
         rel_clean = os.path.relpath(abs_path, repo_root)
         try:
-            resolved_root = str(pathlib.Path(repo_root).resolve())
+            resolved_root = str(QueryPaths.resolve(self._ls, repo_root))
             folders = getattr(self._ls, "_abs_workspace_folders_all", [resolved_root])
             candidate = os.path.join(resolved_root, rel_clean)
             if not any(self._ls._is_path_within_folder(candidate, folder) for folder in folders):
@@ -62,7 +63,7 @@ class MatlabTargets:
             # a trusted link can redirect a selection to a different physical folder
             if not is_trusted and self._ls._has_symlink_or_junction_on_path(repo_root, abs_path, include_root=True):
                 raise ValueError(f"Path {relative_file_path!r} traverses a symlink/junction in an untrusted project.")
-            resolved_abs = str(pathlib.Path(abs_path).resolve())
+            resolved_abs = str(QueryPaths.resolve(self._ls, abs_path))
             if not self._ls._is_path_within_folder(resolved_abs, resolved_root):
                 raise ValueError(f"Path {relative_file_path!r} resolves outside the repository root.")
             if not any(self._ls._is_path_within_folder(resolved_abs, folder) for folder in folders):
@@ -150,6 +151,7 @@ class MatlabTargets:
     def request(self, method: str, target: BoundSymbolTarget | ScriptTarget, **options: object) -> object:
         """Send a selection request and translate structured selection failures."""
         params = {"target": self.encode_bound_target(target), **options}
+        QueryPaths.sent(self._ls)
         try:
             return self._ls.server.send_request(method, params)
         except SolidLSPException as exc:

@@ -47,6 +47,7 @@ from serena.tools import (
     SafeDeleteSymbol,
 )
 from serena.util.text_utils import LineType, MatchedConsecutiveLines, TextLine, TextOutputUtils, find_text_coordinates
+from serena.workspace_read import WorkspaceRead
 from solidlsp.field_analysis import (
     FieldPathCompletenessStatus,
     FieldPathUsagesResult,
@@ -2005,10 +2006,15 @@ class LspApi(FacadeApi):
             contexts[index] = content.to_display_string()
 
         # keep only the formatted snippets when moving to the next file
+        read = WorkspaceRead.current(project)
         for snapshot, indices in by_snapshot.items():
             lang_server = project.get_language_server_manager_or_raise().get_language_server(snapshot.relative_path)
             open_buf = lang_server.find_open_buffer_for_path(snapshot.absolute_path)
-            view = SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
+            view = read.source(lang_server, snapshot) if read is not None and open_buf is None else None
+            if view is None:
+                view = SymbolSourceVerifier.read_verified_source(snapshot, open_buffer=open_buf)
+                if read is not None and open_buf is None:
+                    read.source(lang_server, snapshot, view)
             for index in indices:
                 contexts[index] = self._format_reference_context(view, references[index].line, snapshot.relative_path)
             del view

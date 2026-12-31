@@ -860,6 +860,19 @@ class MatlabLanguageServer(SolidLanguageServer):
             },
         }
 
+    def workspace_read_session(self) -> object | None:
+        if not self.server_started:
+            return None
+        _, lock, reserved, prefixes = self._ensure_reservation_state()
+        with lock:
+            if self.open_file_buffers or reserved or prefixes:
+                return None
+            return self._protocol_session
+
+    def queries_closed_file(self, path: pathlib.Path) -> bool:
+        # logical class overviews can require a workspace-wide analysis
+        return path.suffix.lower() == ".m" and not any(part.startswith("@") for part in path.parts[:-1])
+
     def _require_protocol_session(self) -> _MatlabAnalysisProtocolSession:
         """Return the active validated protocol session or raise if the server is not ready."""
         if not self.server_started:

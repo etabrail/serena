@@ -16,8 +16,11 @@ import re
 import shutil
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -385,6 +388,72 @@ def _create_matlab_refs_project(repo_root: Path) -> Project:
 @pytest.mark.skipif(not language_server_tests_enabled(LanguageServerId.MATLAB), reason=_MATLAB_SKIP_REASON)
 class TestMatlabCrossFileReferencesAndDiagnostics:
     """Isolated clean live MATLAB R2026b acceptance tests for cross-file references and symbol diagnostics."""
+
+    def test_synchronized_tool_answers(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Observe edits after a different poll consumes them and after a delayed response."""
+        from serena.tools import FindReferencingSymbolsTool, GetSymbolsOverviewTool
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "computeValue.m").write_bytes(b"function y = computeValue(x)\n    y = x;\nend\n")
+        project = _create_matlab_refs_project(tmp_path)
+        manager = project.get_language_server_manager_or_raise()
+        try:
+            agent = MagicMock(serena_config=project.serena_config)
+            agent.get_active_project_or_raise.return_value = project
+            agent.get_language_backend.return_value = project.language_backend
+            overview = GetSymbolsOverviewTool(agent)
+            references = FindReferencingSymbolsTool(agent)
+
+            def callers() -> str:
+                return references.apply("computeValue", "computeValue.m", require_complete=True)
+
+            assert "runProbe.m" not in callers()
+            caller = tmp_path / "runProbe.m"
+            source = b"function y = runProbe(x)\n    y = computeValue(x) + 17;\nend\n"
+            caller.write_bytes(source)
+            assert "runProbe" in overview.apply(caller.name, depth=2)
+            first = callers()
+            assert "runProbe.m" in first and "+ 17" in first
+            assert callers() == first
+            assert "runProbe.m" not in references.apply("computeValue", "computeValue.m", include_kinds=[SymbolKind.Class])
+
+            # an independent synchronization consumes the edit
+            caller.write_bytes(source.replace(b"17", b"24"))
+            assert project.ls_sync_file_system_changes() >= 1
+            assert "+ 24" in callers()
+            server = manager.get_language_server(caller.name)
+            with server.open_file(caller.name):
+                server.set_file_buffer_contents(caller.name, source.replace(b"17", b"31").decode())
+                assert "+ 31" in callers()
+            assert "+ 24" in callers()
+
+            # pause an old reply until a later query has observed the replacement
+            pending, resume = Event(), Event()
+            request = server.server.send_request
+
+            def delayed(method: str, *args: Any, **kwargs: Any) -> Any:
+                result = request(method, *args, **kwargs)
+                if method == "matlab/querySymbols" and not pending.is_set():
+                    pending.set()
+                    assert resume.wait(30)
+                return result
+
+            with monkeypatch.context() as scope, ThreadPoolExecutor(max_workers=1) as pool:
+                scope.setattr(server.server, "send_request", delayed)
+                old = pool.submit(overview.apply, caller.name, depth=2)
+                try:
+                    assert pending.wait(30)
+                    caller.write_bytes(source + b"\nfunction y = extraValue(x)\n    y = x;\nend\n")
+                    assert "extraValue" in overview.apply(caller.name, depth=2)
+                finally:
+                    resume.set()
+                assert "extraValue" not in old.result()
+            assert "extraValue" in overview.apply(caller.name, depth=2)
+            assert "runProbe" in overview.apply(caller.name, depth=0)
+            caller.unlink()
+            assert "runProbe.m" not in callers()
+        finally:
+            manager.shutdown()
 
     def test_cross_file_references_diagnostics_and_live_sync(self, tmp_path: Path) -> None:
         repo_root = tmp_path / "refs_repo"

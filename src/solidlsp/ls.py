@@ -95,6 +95,7 @@ from solidlsp.navigation import (
     SymbolBody,
     SymbolQueryCoverage,
 )
+from solidlsp.query_paths import QueryPaths
 from solidlsp.settings import SolidLSPSettings
 from solidlsp.symbol_source import SymbolSourceSnapshot
 from solidlsp.test_impact import AuthoritativeTestImpact
@@ -1689,6 +1690,14 @@ class SolidLanguageServer(ABC):
         """
         return 2
 
+    def workspace_read_session(self) -> object | None:
+        """Identity of a session that supplies authoritative revisions for closed files."""
+        return None
+
+    def queries_closed_file(self, path: Path) -> bool:
+        """Whether a file overview checks the closed file on disk after watched-file delivery."""
+        return False
+
     def notify_files_created(self, relative_file_paths: Sequence[str]) -> None:
         """
         Called when one or more files were newly created on disk (detected outside of Serena's own file
@@ -2169,11 +2178,35 @@ class SolidLanguageServer(ABC):
         :return: True if the path should be ignored, False otherwise
         """
         effective_root = root_path if root_path is not None else self.repository_root_path
+        if (
+            dir_entry is None
+            and ignore_unsupported_files
+            and check_path_for_ignored_dirnames
+            and effective_root == self.repository_root_path
+        ):
+            decisions = QueryPaths.current(self)
+            if decisions is not None:
+                if relative_path not in decisions.ignored:
+                    entry = self.ProjectEntryFromRelPath(relative_path, effective_root)
+                    decisions.ignored[relative_path] = self._ignored_entry(relative_path, effective_root, entry, True, True, None)
+                return decisions.ignored[relative_path]
         if dir_entry is None:
             project_entry = self.ProjectEntryFromRelPath(relative_path, effective_root)
         else:
             project_entry = self.ProjectEntryFromDirEntry(dir_entry, relative_path)
+        return self._ignored_entry(
+            relative_path, effective_root, project_entry, ignore_unsupported_files, check_path_for_ignored_dirnames, dir_entry
+        )
 
+    def _ignored_entry(
+        self,
+        relative_path: str,
+        effective_root: str,
+        project_entry: "SolidLanguageServer.ProjectEntryFromRelPath | SolidLanguageServer.ProjectEntryFromDirEntry",
+        ignore_unsupported_files: bool,
+        check_path_for_ignored_dirnames: bool,
+        dir_entry: os.DirEntry | None,
+    ) -> bool:
         # determine whether the path is a file
         is_file = project_entry.is_file()
 
@@ -2744,6 +2777,9 @@ class SolidLanguageServer(ABC):
         lexical and realpath identities under ``_buffer_reservation_lock``.
         """
         _tx_lock, res_lock, _reserved_paths, _reserved_prefixes = self._ensure_reservation_state()
+        with res_lock:
+            if not self.open_file_buffers:
+                return None
         target_identities = self._reservation_path_identities(abs_path)
         with res_lock:
             for fb in self.open_file_buffers.values():

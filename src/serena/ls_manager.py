@@ -18,6 +18,7 @@ from sensai.util.logging import LogTime
 
 from serena.config.serena_config import LanguageServerFileSystemSyncStrategy, ProjectConfig, SerenaPaths
 from serena.util.file_system import is_symlink_or_junction
+from serena.workspace_read import WorkspaceRead
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerIdLike
 from solidlsp.ls_utils import PathUtils
@@ -599,6 +600,7 @@ class FileChangeDelivery:
     def __init__(self) -> None:
         self._pending: dict[SolidLanguageServer, deque[FileChangeBatch]] = {}
         self._refresh: dict[SolidLanguageServer, dict[Path, _TrackedSourceFile]] = {}
+        self._deferred: dict[SolidLanguageServer, WorkspaceRead] = {}
 
     @staticmethod
     def recipients(servers: Sequence[SolidLanguageServer]) -> list[SolidLanguageServer]:
@@ -613,10 +615,12 @@ class FileChangeDelivery:
     def enqueue(self, server: SolidLanguageServer, batch: FileChangeBatch) -> None:
         self._pending.setdefault(server, deque()).append(batch)
 
-    @staticmethod
-    def _refresh_created(server: SolidLanguageServer, refresh: dict[Path, _TrackedSourceFile]) -> None:
+    def _refresh_created(self, server: SolidLanguageServer, refresh: dict[Path, _TrackedSourceFile], read: WorkspaceRead | None) -> None:
         """Prime new documents independently after the server has received the creation events."""
         for path, item in tuple(refresh.items()):
+            if read is not None and read.can_defer(server, path):
+                self._deferred[server] = read
+                continue
             try:
                 if item.lexical_path.is_file():
                     with server.open_file(item.open_path):
@@ -629,23 +633,31 @@ class FileChangeDelivery:
                 log.warning("Cannot open new source file %s", item.lexical_path, exc_info=True)
             del refresh[path]
 
-    def flush(self, recipients: Sequence[SolidLanguageServer]) -> None:
+    def flush(self, recipients: Sequence[SolidLanguageServer], read: WorkspaceRead | None = None) -> None:
         # keep failed batches in order without replaying successful sends on other servers
         error: Exception | None = None
         for server in dict.fromkeys((*self._pending, *self._refresh)):
+            previous = self._deferred.pop(server, None)
             if server not in recipients:
                 self._pending.pop(server, None)
                 self._refresh.pop(server, None)
                 continue
             queue = self._pending.get(server)
             refresh = self._refresh.setdefault(server, {})
+            defer = read
+            if previous is not None:
+                if previous.confirmed(server):
+                    refresh.pop(previous.path, None)
+                else:
+                    # retry a failed or unfinished query before deferring any more work
+                    defer = None
             try:
                 with server.local_file_delivery() if isinstance(server, SolidLanguageServer) else nullcontext():
                     while queue:
                         batch = queue[0]
                         batch.send(server, refresh)
                         queue.popleft()
-                    self._refresh_created(server, refresh)
+                    self._refresh_created(server, refresh, defer)
             except Exception as exc:
                 if error is None:
                     error = exc
@@ -1280,7 +1292,7 @@ class LanguageServerFileChangeNotifier:
                 return 0
             count = self.detect_locked()
             if self.delivery:
-                self.delivery.flush(self._running_recipients())
+                self.delivery.flush(self._running_recipients(), WorkspaceRead.current(self._project))
             return count
 
     def detect_locked(self) -> int:

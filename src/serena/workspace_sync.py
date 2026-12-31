@@ -18,6 +18,7 @@ from serena.ls_manager import (
 from serena.lsp.lsp_backend import configured_language_servers_context
 from serena.ntfs import NtfsJournal
 from serena.util.file_system import is_symlink_or_junction
+from serena.workspace_read import WorkspaceRead, WorkspaceReadCache
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_utils import PathUtils
 from solidlsp.lsp_protocol_handler.lsp_types import FileChangeType
@@ -78,6 +79,56 @@ class _Volume:
     acknowledged: dict[str, int] = field(default_factory=dict)
 
 
+class _HeldContents:
+    """Last observed contents of the sources that are open elsewhere.
+
+    NTFS does not record a repeated write through the same handle, and the writer can restore the modification time.
+    Only the contents reveal such a write.
+    """
+
+    _LIMIT = 64 << 20
+    """the maximum number of bytes retained across all files"""
+
+    def __init__(self) -> None:
+        self._contents: dict[str, bytes | None] = {}
+        self._size = 0
+
+    def clear(self) -> None:
+        self._contents.clear()
+        self._size = 0
+
+    def forget(self, key: str) -> None:
+        self._size -= len(self._contents.pop(key, None) or b"")
+
+    def observe(self, key: str, path: Path, held: bool) -> bool:
+        """Compare a file with its previous observation, up to and including the first one after its last close.
+
+        A file exceeding the limit counts as changed in every comparison.
+        A held file that nobody can read counts as changed once it becomes readable.
+
+        :param key: the tracking key
+        :param path: the resolved path
+        :param held: whether the file is still open elsewhere, determined before this call
+        :return: whether the contents may have changed since the previous observation
+        """
+        known = key in self._contents
+        if not known and not held:
+            return False
+        previous = self._contents.get(key)
+        self.forget(key)
+
+        content: bytes | None = None
+        readable = True
+        try:
+            content = NtfsJournal.contents(path, self._LIMIT - self._size)
+        except OSError:
+            readable = False
+        if held:
+            self._contents[key] = content
+            self._size += len(content or b"")
+        return known and (readable or not held) and (content is None or content != previous)
+
+
 class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
     """Reconcile the changed part of a workspace under the notifier's poll lock."""
 
@@ -91,6 +142,9 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._baseline: dict[str, _TrackedSourceFile] = {}
         self._dirty: set[str] = set()
         self._writes: set[str] = set()
+        self._held = _HeldContents()
+        self._reads = WorkspaceReadCache()
+        self._creations: dict[_Entry, int] = {}
         self._check: set[_Entry] = set()
         self._match_shebang = False
         self._missing: set[tuple[_Entry | None, Path]] = set()
@@ -106,6 +160,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._baseline.clear()
         self._dirty.clear()
         self._writes.clear()
+        self._held.clear()
         self._initialized = False
 
     def _release_index(self) -> None:
@@ -116,6 +171,8 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         self._clear_entries()
 
     def _clear_entries(self) -> None:
+        self._reads.reset()
+        self._creations.clear()
         self._paths.clear()
         self._check.clear()
         self._missing.clear()
@@ -218,9 +275,15 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         previous = self._baseline.get(key)
         signature = (info.st_mtime_ns, info.st_size)
         observed_write = previous is not None and previous.identity == (entry.device, entry.number) and previous.stat_sig != signature
-        if volume.journal is not None and volume.journal.needs_recheck(resolved, entry.number, observed_write):
-            self.work.uncertain += 1
-            self._check.add(entry)
+        if volume.journal is not None:
+            held = not volume.journal.is_unshared(resolved)
+            if held:
+                self.work.uncertain += 1
+                self._check.add(entry)
+            if eligible and self._held.observe(key, resolved, held):
+                self._writes.add(key)
+            if held and (observed_write or key in self._writes):
+                volume.journal.expect_summary(entry.number)
         if not eligible:
             return
         relative = PathUtils.get_relative_path(str(path), self._project.project_root)
@@ -236,6 +299,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         )
         # keep the original key if the configured languages change before removal
         entry.tracking_key = key
+        self._reads.track(path)
         self._candidates[key].add(entry)
         self._dirty.add(key)
 
@@ -269,6 +333,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
         if not self._paths[entry.path]:
             del self._paths[entry.path]
         if entry.tracking_key is not None:
+            self._reads.discard(entry.path)
             key = entry.tracking_key
             self._candidates[key].remove(entry)
             if not self._candidates[key]:
@@ -296,9 +361,37 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                 pass
         self._replace(entry)
 
+    def _add_requested_child(self, folder: _Entry, number: int) -> bool:
+        """Match a single closed creation to the first new component of the requested path."""
+        read = WorkspaceRead.current(self._project)
+        if read is None or folder.link or folder.root.owners or not read.path.is_relative_to(folder.path):
+            return False
+        parts = read.path.relative_to(folder.path).parts
+        if not parts or ".." in parts or parts[0] in folder.children:
+            return False
+
+        # confirm spelling and identity without enumerating siblings
+        child = folder.path / parts[0]
+        try:
+            info = child.lstat()
+            if (
+                (info.st_dev, info.st_ino) != (folder.device, number)
+                or info.st_nlink != 1
+                or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or str(child.resolve(strict=True)) != str(child)
+            ):
+                return False
+        except (OSError, RuntimeError):
+            return False
+        self._add(folder.root, folder, child)
+        return True
+
     def _relist(self, folder: _Entry) -> None:
         """Reconcile names in one affected parent without descending into unchanged subtrees."""
         if not folder.active or not folder.directory:
+            return
+        creation = self._creations.get(folder)
+        if creation is not None and self._add_requested_child(folder, creation):
             return
         self.work.listings += 1
         try:
@@ -316,6 +409,7 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             self._add(folder.root, folder, folder.path / name, directory_hint=directory)
 
     def _read_changes(self) -> tuple[set[_Entry], set[_Entry], set[_Entry]]:
+        self._creations.clear()
         # Freeze each volume interval against the identities in the previous index.
         check = self._check.copy()
         self.work.rechecks = len(check)
@@ -333,6 +427,12 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             if changes.recovery:
                 self.work.recovery = changes.recovery
                 scans.update(volume.boundaries)
+                if not changes.continued:
+                    # a scan cannot detect lost writes that preserved size and modification time
+                    for entries in volume.references.values():
+                        for entry in entries:
+                            if entry.tracking_key is not None:
+                                self._writes.add(entry.tracking_key)
                 continue
             for number in changes.files:
                 check.update(volume.references[number])
@@ -345,6 +445,9 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
                         self._writes.add(key)
             for number in changes.directories:
                 parents.update(volume.references[number])
+                creation = changes.creations.get(number)
+                if creation is not None and creation[1] and len(volume.references[number]) == 1:
+                    self._creations[next(iter(volume.references[number]))] = creation[0]
 
         return scans, check, parents
 
@@ -430,10 +533,43 @@ class WorkspaceChangeDetector(LanguageServerFileChangeEventDetector):
             self._writes.discard(key)
             if current is None:
                 self._baseline.pop(key, None)
+                self._held.forget(key)
             else:
                 self._baseline[key] = current
             self._dirty.remove(key)
+        # publish after delivery has been queued, even when another consumer initiated the poll
+        session = self._read_session(servers)
+        revision = self._reads.publish(session, bool(updates) or acknowledge)
+        read = WorkspaceRead.current(self._project)
+        if read is not None and session is not None and not acknowledge:
+            read.bind(servers[0], session, self._reads, revision)
         return events
+
+    def _read_session(self, servers: Sequence[SolidLanguageServer]) -> object | None:
+        """Permit reuse only for one fully observed root and one recipient with no pending edits."""
+        if (
+            len(servers) != 1
+            or not self._trusted
+            or len(self._roots) != 1
+            or len(self._volumes) != 1
+            or len(self._check) != 1
+            or self._dirty
+            or self._missing
+            or self._blocked
+            or self.work.recovery
+            or self._reset
+            or self.work.uncertain
+            or self.work.reserved
+        ):
+            return None
+        root = next(iter(self._check))
+        volume = next(iter(self._volumes.values()))
+        if root.parent is not None or str(root.path) != str(root.resolved) or volume.journal is None or len(volume.boundaries) != 1:
+            return None
+        server = servers[0]
+        if isinstance(server, SolidLanguageServer) and list(server.file_event_recipients()) == [server]:
+            return server.workspace_read_session()
+        return None
 
     def detect_events(self, configured_servers: Sequence[SolidLanguageServer]) -> list[tuple[_TrackedSourceFile, FileChangeType]]:
         self.work = SyncWork()

@@ -6,7 +6,7 @@ import struct
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock
@@ -16,6 +16,7 @@ import pytest
 from serena.config.serena_config import ProjectConfig, SerenaConfig
 from serena.ls_manager import LanguageServerFileChangeEvent, LanguageServerManager
 from serena.project import Project
+from serena.workspace_read import WorkspaceRead
 from solidlsp import SolidLanguageServer
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 
@@ -86,6 +87,54 @@ def test_open_across_discovery_and_reset(tmp_path: Path) -> None:
                 assert manager.sync_file_system_changes() == 1
                 assert manager.sync_file_system_changes() == 0
     assert _events(server) == [(source.as_uri(), FileChangeType.Changed)] * 5
+
+
+def test_requested_path_never_hides_other_creations_or_replacements(tmp_path: Path) -> None:
+    server = _server()
+    folder = tmp_path / "pkg"
+    folder.mkdir()
+    first, second, third = (folder / name for name in ("first.py", "second.py", "third.py"))
+    with _workspace(tmp_path, server) as manager:
+
+        def query(path: Path) -> int:
+            with WorkspaceRead.request(manager._project, str(path.relative_to(tmp_path)), overview=True):
+                return manager.sync_file_system_changes()
+
+        # a folder request, an exact match and an unrelated hint
+        first.write_text("x = 1")
+        assert query(folder) == 1
+        second.write_text("x = 2")
+        assert query(second) == 1
+        third.write_text("x = 3")
+        assert query(second) == 1
+
+        # replace one file and rename another before the same poll
+        replacement = folder / "edit.tmp"
+        replacement.write_text("x = 4")
+        replacement.replace(second)
+        moved = folder / "moved.py"
+        third.rename(moved)
+        assert query(second) == 3
+        assert query(moved) == 0
+        assert set(_events(server)) == {
+            (first.as_uri(), FileChangeType.Created),
+            (second.as_uri(), FileChangeType.Created),
+            (third.as_uri(), FileChangeType.Created),
+            (second.as_uri(), FileChangeType.Changed),
+            (third.as_uri(), FileChangeType.Deleted),
+            (moved.as_uri(), FileChangeType.Created),
+        }
+
+        # a new subtree can contain more than the selected file
+        nested = folder / "sub"
+        nested.mkdir()
+        for name in ("a.py", "b.py"):
+            (nested / name).write_text("pass")
+        assert query(nested / "a.py") == 2
+        for name in ("c.py", "d.py"):
+            (nested / name).write_text("pass")
+        assert query(nested / "c.py") == 2
+        assert query(first) == 0
 
 
 def test_rename_new_subtree_replacement_and_hard_links(tmp_path: Path) -> None:
@@ -282,6 +331,107 @@ def test_changed_content_with_reused_timestamp(tmp_path: Path, reset: bool) -> N
         if reset:
             manager.reset_file_change_baseline()
         assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 0
+    assert _events(server) == [(source.as_uri(), FileChangeType.Changed)]
+
+
+@pytest.mark.parametrize("before_discovery", [True, False])
+@pytest.mark.parametrize("write_before_close", [True, False])
+def test_open_handle_repeats_writes_with_reused_timestamp(tmp_path: Path, before_discovery: bool, write_before_close: bool) -> None:
+    journal = NtfsJournal.open(tmp_path)
+    if journal is None:
+        pytest.skip("Needs a readable NTFS journal")
+    journal.close()
+    source = tmp_path / "main.py"
+    source.write_bytes(b"x = 0")
+    original = source.stat()
+    server = _server()
+    with ExitStack() as stack:
+        if not before_discovery:
+            manager = stack.enter_context(_workspace(tmp_path, server))
+        writer = stack.enter_context(source.open("r+b", buffering=0))
+
+        def save(content: bytes) -> None:
+            writer.seek(0)
+            writer.write(content)
+            os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        if before_discovery:
+            save(b"x = 1")
+            manager = stack.enter_context(_workspace(tmp_path, server))
+        for content in (b"x = 2", b"x = 3"):
+            save(content)
+            assert manager.sync_file_system_changes() == 1
+            assert manager.sync_file_system_changes() == 0
+
+        # the last close reports only contents that have not been reported yet
+        if write_before_close:
+            save(b"x = 4")
+        writer.close()
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert manager.sync_file_system_changes() == (1 if write_before_close else 0)
+        assert manager.sync_file_system_changes() == 0
+    assert _events(server) == [(source.as_uri(), FileChangeType.Changed)] * (3 if write_before_close else 2)
+
+
+def test_exclusive_writer_is_reported_once_readable(tmp_path: Path) -> None:
+    from serena.ntfs import win32con, win32file
+
+    journal = NtfsJournal.open(tmp_path)
+    if journal is None:
+        pytest.skip("Needs a readable NTFS journal")
+    journal.close()
+    source = tmp_path / "main.py"
+    source.write_bytes(b"x = 0")
+    original = source.stat()
+    server = _server()
+    with _workspace(tmp_path, server) as manager:
+        with closing(win32file.CreateFile(str(source), win32con.GENERIC_WRITE, 0, None, win32con.OPEN_EXISTING, 0, None)) as writer:
+            for content, reported in ((b"x = 1", 1), (b"x = 2", 0)):
+                win32file.SetFilePointer(writer, 0, win32file.FILE_BEGIN)
+                win32file.WriteFile(writer, content)
+                os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+                assert manager.sync_file_system_changes() == reported
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert manager.sync_file_system_changes() == 1
+        assert manager.sync_file_system_changes() == 0
+    assert _events(server) == [(source.as_uri(), FileChangeType.Changed)] * 2
+
+
+@pytest.mark.parametrize("gap", ["truncated", "inactive"])
+def test_journal_gap_reloads_save_with_reused_timestamp_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str) -> None:
+    from serena.ntfs import win32file
+
+    journal = NtfsJournal.open(tmp_path)
+    if journal is None:
+        pytest.skip("Needs a readable NTFS journal")
+    journal.close()
+    source = tmp_path / "main.py"
+    source.write_bytes(b"x = 0")
+    original = source.stat()
+    server = _server()
+    device_control = win32file.DeviceIoControl
+    interrupted = False
+
+    def device_call(handle, command, *args):
+        if command != NtfsJournal._QUERY or not interrupted:
+            return device_control(handle, command, *args)
+        if gap == "inactive":
+            raise win32file.error(1179, "DeviceIoControl", "The volume change journal is not active.")
+
+        # drop all records preceding the current end
+        journal_id, _, end, _ = struct.unpack_from("<Qqqq", device_control(handle, command, *args))
+        return struct.pack("<Qqqq", journal_id, end, end, end)
+
+    monkeypatch.setattr(win32file, "DeviceIoControl", device_call)
+    with _workspace(tmp_path, server) as manager:
+        source.write_bytes(b"x = 1")
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        interrupted = True
+        assert manager.sync_file_system_changes() == 1
+
+        # an inactive journal stays inactive, whereas a truncated one continues with new records
+        interrupted = gap == "inactive"
         assert manager.sync_file_system_changes() == 0
     assert _events(server) == [(source.as_uri(), FileChangeType.Changed)]
 
@@ -800,6 +950,43 @@ def test_shutdown_releases_blocked_sender_and_retires_polls(tmp_path: Path) -> N
         assert manager.sync_file_system_changes() == 0
         source.write_text("value = 200")
         assert manager.sync_file_system_changes() == 0
+
+
+@pytest.mark.parametrize("outcome", ["complete", "unsupported", "interrupted", "restarted"])
+def test_new_file_stays_pending_until_a_complete_closed_query(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from solidlsp.ls import SymbolQueryResult
+    from solidlsp.navigation import SymbolQueryCoverage
+    from test.serena.test_transactional_workspace_edit import _make_dummy_ls
+
+    journal = NtfsJournal.open(tmp_path)
+    if journal is None:
+        pytest.skip("Needs a readable NTFS journal")
+    journal.close()
+    server, rpc = _make_dummy_ls(tmp_path)
+    server.ls_id = LanguageServerId.PYTHON
+    server.config = LanguageServerConfig(ls_id=server.ls_id, is_project_trusted=True)
+    session = object()
+    monkeypatch.setattr(server, "stop", MagicMock())
+    monkeypatch.setattr(server, "workspace_read_session", lambda: session)
+    monkeypatch.setattr(server, "is_ignored_path", MagicMock(return_value=False))
+    monkeypatch.setattr(server, "queries_closed_file", lambda path: True)
+    with _workspace(tmp_path, server) as manager:
+        new = tmp_path / "first.py"
+        new.write_text("pass")
+        with WorkspaceRead.request(manager._project, new.name, overview=True) as read:
+            assert manager.sync_file_system_changes() == 1
+            rpc.notify.did_change_watched_files.assert_called_once()
+            rpc.notify.did_open_text_document.assert_not_called()
+            if outcome == "unsupported":
+                read.confirm(server, SymbolQueryResult(coverage=SymbolQueryCoverage(unsupported_codes=("matlab_unavailable",))))
+            elif outcome != "interrupted":
+                read.confirm(server, SymbolQueryResult(scope_kind="file"))
+        if outcome == "restarted":
+            session = object()
+        assert manager.sync_file_system_changes() == 0
+        assert manager.sync_file_system_changes() == 0
+        assert rpc.notify.did_open_text_document.call_count == int(outcome != "complete")
+        assert rpc.notify.did_close_text_document.call_count == int(outcome != "complete")
 
 
 def test_unreadable_created_file_does_not_block_later_events(tmp_path: Path) -> None:

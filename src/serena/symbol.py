@@ -19,6 +19,7 @@ from sensai.util.string import ToStringMixin
 
 import serena.jetbrains.jetbrains_types as jb
 from serena.util.file_system import normalize_platform_path
+from serena.workspace_read import WorkspaceRead
 from solidlsp import SolidLanguageServer, ls_types
 from solidlsp.field_analysis import FieldPathUsagesResult, StructShapeResult, StructShapeSiteMode
 from solidlsp.ls import (
@@ -1494,6 +1495,8 @@ class LanguageServerSymbolRetriever:
                 include_imports=False,
                 include_body=include_body,
             )
+            if read := WorkspaceRead.current(self.project):
+                read.confirm(lang_server, auth_result)
             return _AuthoritativeReferenceProjector(auth_result).project(
                 include_kinds=include_kinds,
                 exclude_kinds=exclude_kinds,
@@ -2889,6 +2892,8 @@ class LanguageServerSymbolRetriever:
             )
             query_res = lang_server.request_symbol_query(query)
             unified_nodes = lang_server.materialize_symbol_query_result(query_res, include_body=False)
+            if read := WorkspaceRead.current(self.project):
+                read.confirm(lang_server, query_res)
             return LanguageServerSymbolQueryResult(
                 symbols=[LanguageServerSymbol(node) for node in unified_nodes],
                 coverage=query_res.coverage,

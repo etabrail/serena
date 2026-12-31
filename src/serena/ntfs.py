@@ -22,10 +22,14 @@ class VolumeChanges:
 
     files: set[int] = field(default_factory=set)
     directories: set[int] = field(default_factory=set)
+    creations: dict[int, tuple[int, bool]] = field(default_factory=dict)
+    """first new ID and close status for a parent with exactly one creation"""
     writes: dict[int, int] = field(default_factory=dict)
     records: int = 0
     distance: int = 0
     recovery: str | None = None
+    continued: bool = False
+    """whether the journal was already unavailable at the previous read"""
 
 
 class NtfsJournal:
@@ -44,6 +48,7 @@ class NtfsJournal:
 
     def __init__(self, mount: str) -> None:
         self._unclosed_writes: set[int] = set()
+        self._unavailable = False
         self._handle = win32file.CreateFile(mount, 0, self._SHARE, None, win32con.OPEN_EXISTING, win32con.FILE_FLAG_BACKUP_SEMANTICS, None)
         try:
             self._journal_id, _, self._position, _ = self._query()
@@ -127,6 +132,22 @@ class NtfsJournal:
             raise OSError(str(exc)) from exc
         return names
 
+    @classmethod
+    def contents(cls, path: Path, limit: int) -> bytes | None:
+        """Read a file without preventing others from writing, renaming or deleting it.
+
+        :param path: the file
+        :param limit: the maximum size in bytes
+        :return: the contents or None if the file is larger
+        """
+        try:
+            handle = win32file.CreateFile(str(path), win32con.GENERIC_READ, cls._SHARE, None, win32con.OPEN_EXISTING, 0, None)
+            with closing(handle):
+                size = win32file.GetFileSize(handle)
+                return None if size > limit else win32file.ReadFile(handle, size + 1)[1]
+        except win32file.error as exc:
+            raise OSError(str(exc)) from exc
+
     def boundary(self) -> int:
         """Sample a position for an explicit edit without consuming any other records."""
         try:
@@ -135,16 +156,12 @@ class NtfsJournal:
         except win32file.error:
             return 0
 
-    def needs_recheck(self, path: Path, number: int, observed_write: bool) -> bool:
-        """Keep checking a file while NTFS can combine writes into a single record."""
-        if number in self._unclosed_writes:
-            return True
-        if self.is_unshared(path):
-            return False
-        if observed_write:
-            # a stream open before discovery can hide all records except the final summary
-            self._unclosed_writes.add(number)
-        return True
+    def expect_summary(self, number: int) -> None:
+        """Treat the next close record of an open file as the summary of a write that is already known.
+
+        A stream open before discovery can hide all records except this summary.
+        """
+        self._unclosed_writes.add(number)
 
     def read(self, tracked: Set[int]) -> VolumeChanges:
         """Consume a bounded interval. A gap requires rebuilding the covered trees."""
@@ -172,6 +189,9 @@ class NtfsJournal:
             self._journal_id = journal_id
         except (win32file.error, struct.error):
             changes.recovery = "journal unavailable"
+            changes.continued, self._unavailable = self._unavailable, True
+        else:
+            self._unavailable = False
         if changes.recovery:
             self._unclosed_writes.clear()
         return changes
@@ -196,6 +216,15 @@ class NtfsJournal:
                 if closed:
                     self._unclosed_writes.discard(file_id)
             if parent in tracked and reason & self._NAMESPACE:
+                # Only an isolated creation can be reconciled from a caller's path hint.
+                if reason & self._NAMESPACE == 0x100 and file_id not in tracked:
+                    previous = changes.creations.get(parent)
+                    if parent not in changes.directories or (previous and previous[0] == file_id):
+                        changes.creations[parent] = file_id, bool(reason & 0x80000000)
+                    else:
+                        changes.creations.pop(parent, None)
+                else:
+                    changes.creations.pop(parent, None)
                 changes.directories.add(parent)
             offset += length
         return True
