@@ -60,6 +60,78 @@ class Workload:
         return max(json.loads(line)["entries"] for line in source.read_text(encoding="utf8").splitlines())
 
 
+@dataclass(frozen=True)
+class ReleaseRoutes:
+    """Service calls generated in one disposable checkout."""
+
+    depth: int
+    publishers: tuple[str, ...]
+    affected: dict[str, str]
+    paths: dict[str, list[list[str]]]
+
+    ROOT = "matlab/src/+relay"
+    SOURCE = ROOT + "/+live/cutoff.m"
+    CASES = {"routes": "small", "routes-large": "large"}
+
+    @classmethod
+    def prepare(cls, project: Path, output: Path, record: dict) -> ReleaseRoutes:
+        # keep the oracle outside the indexed project and the generated baseline out of the edit diff
+        data = subprocess.check_output(
+            [sys.executable, "-B", "qualification/routes.py", "generate", ".", "--size", cls.CASES[record["case"]]], cwd=project
+        )
+        (output / "routes.json").write_bytes(data)
+        manifest = json.loads(data)
+        files = manifest["files"]
+        subprocess.run(["git", "add", "--", *files], cwd=project, check=True)
+        record["matlab_files"].extend(files)
+        return cls(
+            manifest["depth"],
+            tuple(row["publisher"] for row in manifest["reports"]),
+            {item["test"]: name for name, item in manifest["plan"].items()},
+            {name: [item["primary"], item["audit"]] for name, item in manifest["plan"].items()},
+        )
+
+    def selection(self, data: dict) -> dict[str, str]:
+        """Match each test to its publisher, including both ends of its call chain."""
+        observed = {}
+        for test in data["impacted_tests"]:
+            symbol = test["test_symbol"]
+            chain = test["call_chain"]
+            path = "matlab/tests/TestRelease.m"
+            require(
+                test["relative_path"] == path
+                and test["distance"] == self.depth + 2
+                and len(chain) == self.depth + 3
+                and chain[0] == f"{self.SOURCE}::cutoff"
+                and chain[-1] == f"{path}::{symbol}",
+                f"Unexpected release route {test}",
+            )
+            publisher = chain[-2].split("::")[-1]
+            require(chain[-2] == f"{self.ROOT}/{publisher}.m::{publisher}", f"Wrong publisher binding {chain[-2]}")
+            sequence = []
+            for step in reversed(chain[:-2]):
+                filename, name = step.split("::")
+                file = Path(filename)
+                require(file.stem == name, f"Wrong release service binding {step}")
+                sequence.append(".".join([*(part[1:] for part in file.parts if part.startswith("+")), name]))
+            require(sequence in self.paths.get(publisher, []), f"Wrong service chain for {publisher}: {sequence}")
+            observed[symbol] = publisher
+        require(len(observed) == len(data["impacted_tests"]) and observed == self.affected, f"Unexpected release selection {observed}")
+        return observed
+
+    @staticmethod
+    def edit(name: str, body: str) -> str:
+        """Extend the shared report and opt in the selected publishers."""
+        updated = body.replace("summarize(primary, audit)", "summarize(primary, audit, scores)")
+        require(updated != body, f"Review the report call in {name}")
+        if name == "summarize":
+            updated = (
+                updated.removesuffix("end")
+                + "if nargin == 3\n    report.support = [nnz(scores == primary), nnz(scores == audit)];\nend\nend"
+            )
+        return updated
+
+
 PRESSURE = {"heap-pressure": Workload(14, heap_mib=512), "map-pressure": Workload(14, heap_mib=12288)}
 WORKLOADS = {
     **PRESSURE,

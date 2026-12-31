@@ -33,7 +33,7 @@ from scripts.qualify_matlab_pair import (
     prepared_bin_edit,
     run_matrix,
 )
-from scripts.qualify_matlab_toy import handle_targets
+from scripts.qualify_matlab_toy import ReleaseRoutes, handle_targets
 
 
 def test_batch_dispatch_requires_both_sites_and_complete_status() -> None:
@@ -46,6 +46,25 @@ def test_batch_dispatch_requires_both_sites_and_complete_status() -> None:
     for change in ({"status": "partial"}, {"unresolved_sites": [{}]}, {"workspace_callees": [{**target, "sites": [binding]}]}):
         with pytest.raises(RuntimeError):
             handle_targets({**response, **change})
+
+
+def test_release_routes_match_each_test_to_its_publisher() -> None:
+    routes = ReleaseRoutes(
+        1, ("publish01", "publish02"), {"TestRelease/release02": "publish01"}, {"publish01": [["relay.team03.rank", "relay.live.cutoff"]]}
+    )
+    chain = [
+        f"{routes.SOURCE}::cutoff",
+        "matlab/src/+relay/+team03/rank.m::rank",
+        "matlab/src/+relay/publish01.m::publish01",
+        "matlab/tests/TestRelease.m::TestRelease/release02",
+    ]
+    test = {"relative_path": "matlab/tests/TestRelease.m", "test_symbol": "TestRelease/release02", "distance": 3, "call_chain": chain}
+    assert routes.selection({"impacted_tests": [test]}) == routes.affected
+    wrong = [*chain[:2], "matlab/src/+relay/publish02.m::publish02", chain[-1]]
+    detour = [chain[0], "matlab/src/+relay/+team02/rank.m::rank", *chain[2:]]
+    for selection in ([], [test, test], [{**test, "call_chain": wrong}], [{**test, "distance": 2}], [{**test, "call_chain": detour}]):
+        with pytest.raises(RuntimeError):
+            routes.selection({"impacted_tests": selection})
 
 
 def test_private_reference_evidence_retains_the_unresolved_sites() -> None:
@@ -122,11 +141,12 @@ def test_prepared_bin_edit_preserves_nesting(width: int) -> None:
     )
     needle, replacement = prepared_bin_edit(original)
     assert needle == original
-    assert replacement.splitlines()[-5:] == [
+    assert replacement.splitlines()[-6:] == [
         margin + line
         for line in (
             "if prepared",
-            "    cleanMaxVals(b) = scores.sortedScoresDesc(1);",
+            "    sortedScores = scores.sortedScoresDesc;",
+            "    cleanMaxVals(b) = sortedScores(1);",
             "else",
             "    cleanMaxVals(b) = max(double(scores));",
             "end",

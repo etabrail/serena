@@ -176,6 +176,30 @@ The runner checks the full index before an edit. A partial semantic response alw
 Read-only diagnostics after a refusal have no authority to permit an edit. A controlled refusal passes only
 the specific safety check. A server failure fails qualification. Graph samples give lower bounds.
 
+### Release routing exercise
+
+Use the optional `routes` and `routes-large` cases with a toy revision that
+includes `qualification/routes.py`. Each trial generates the services in its
+own clone. The two cases use 12 and 40 publishers, respectively. Each
+publisher has two branches. The shortest path from the live source to a test
+has six or eleven edges. The default four-hop search cannot reach the tests.
+
+```powershell
+& $py scripts\qualify_matlab_pair.py --root $root --server $server --output tmp\routes-01 --case routes --case routes-large --repeats 1 --jobs 2
+```
+
+The driver checks the complete test selection and one valid path per test
+against the generated wiring. It checks all callers of the shared helper.
+It then edits the helper and only the affected publishers. Each interface
+must recover the same impact after editing. Inspect `routes.json` for the
+wiring, `changes.diff` for the edits and `matlab.log` for the behaviour checks.
+The small suite runs 40 tests. The large suite runs 68.
+
+For an agent trial, use the toy README's separate prepare, plan and grade
+commands. Keep the manifest and the reference tree outside the agent's
+workspace. The paired driver uses a scripted implementation. Its success
+does not establish that an agent can choose the edits independently.
+
 ### Full jam-ba integration
 
 Use the real project when you need the production data, workspace size or

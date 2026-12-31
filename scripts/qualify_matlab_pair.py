@@ -161,7 +161,8 @@ for b = 1:nBins
         binCounts(b) = numel(scores);
     end"""
 BIN_MAX = """if prepared
-    cleanMaxVals(b) = scores.sortedScoresDesc(1);
+    sortedScores = scores.sortedScoresDesc;
+    cleanMaxVals(b) = sortedScores(1);
 else
     cleanMaxVals(b) = max(double(scores));
 end"""
@@ -507,6 +508,39 @@ class Trial:
                 "find_outgoing_calls", caller_kind="name", name_path="RouteTable/batch", relative_path=toy.ROUTES, include_external=True
             )
             self.record["calls"] = toy.handle_targets(calls)
+
+    async def release_routes(self, routes: toy.ReleaseRoutes) -> list[str]:
+        """Select the impact set, extend its reports and confirm the routes after editing."""
+        before = inputs(self.project)
+
+        async def inspect() -> dict[str, str]:
+            await self.resolve("relay.live.cutoff", routes.SOURCE)
+            result = await self.query("find_impacted_tests", relative_paths=[routes.SOURCE], max_depth=12, max_nodes=512)
+            await self.references("summarize", f"{routes.ROOT}/summarize.m", {f"{p}.m": 1 for p in routes.publishers})
+            return routes.selection(result)
+
+        # collect the complete edit plan before the first write
+        selection = await inspect()
+        self.record["toy_evidence"] = selection
+        edits = {}
+        expected = before.copy()
+        for name in ["summarize", *sorted(selection.values())]:
+            path = f"{routes.ROOT}/{name}.m"
+            result = await self.query("find_symbol", name_path_pattern=name, relative_path=path, include_body=True)
+            require(len(result) == 1 and result[0]["qualified_name"] == f"relay.{name}", f"Wrong report target {name}")
+            body = result[0]["body"]
+            require(before[path].rstrip() == body.encode(), f"Unexpected contents of {path}")
+            edits[path] = routes.edit(name, body)
+            expected[path] = before[path].replace(body.encode(), edits[path].encode())
+
+        # publish through the selected interface and verify the complete workspace
+        compare_inputs(before, inputs(self.project))
+        for path, replacement in edits.items():
+            await self.probe.call("replace_symbol_body", name_path=Path(path).stem, relative_path=path, body=replacement)
+        compare_inputs(expected, inputs(self.project))
+        require(await inspect() == selection, "The release routes changed during editing")
+        self.record["changed"] = sorted(edits)
+        return sorted(edits)
 
     async def mitigation(self) -> list[str]:
         """Add an optional improvement count in a disposable checkout."""
@@ -1636,6 +1670,14 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
         path = Path(name)
         symbol = ".".join(s.lstrip("+") for s in path.with_suffix("").parts if s.startswith("+") or s == path.stem)
         commands.append(f"assert(strcmpi(which('{symbol}'),fullfile(pwd,'{name.replace('/', os.sep)}')),'{symbol}');")
+    if project.name == TOY and record["case"] in toy.ReleaseRoutes.CASES:
+        manifest = (output / "routes.json").as_posix().replace("'", "''")
+        commands.extend(
+            [
+                f"routes = jsondecode(fileread('{manifest}'));",
+                "eval(fileread('qualification/verifyRoutes.m.in'));",
+            ]
+        )
     if project.name == TOY and record["case"] == "mitigation":
         commands.append(
             "a=sampleState(); b=a; b.binScores={ [1;2]; 3; [9;10] }; "
@@ -1679,6 +1721,8 @@ def run_tests(project: Path, changed: list[str], profile: Profile, output: Path,
     record["tests"] = record["matlab_results"]["passed"]
     if project.name == TOY:
         expected_count = 20 if historical else 28
+        if record["case"] in toy.ReleaseRoutes.CASES:
+            expected_count += len(json.loads((output / "routes.json").read_bytes())["reports"])
         require(record["tests"] == expected_count, f"Expected all {expected_count} toy tests, got {record['tests']}")
     if project.name == "jam-da" and not historical:
         expected_tests = JamDaInventory.for_project(project).tests
@@ -1726,6 +1770,7 @@ async def execute(
         if case in toy.WORKLOADS:
             toy.WORKLOADS[case].prepare(project, record)
             record["matlab_files"].append(toy.GRAPH)
+        routes = toy.ReleaseRoutes.prepare(project, output, record) if case in toy.ReleaseRoutes.CASES else None
         record["stage5_configured"] = bool(os.environ.get("JAM_BA_FROZEN_STAGE5"))
         if case == "trace":
             text_start = time.perf_counter()
@@ -1780,6 +1825,8 @@ async def execute(
                         await trial.unbound()
                     elif case == "historical":
                         changed = await trial.historical(profile)
+                    elif routes is not None:
+                        changed = await trial.release_routes(routes)
                     elif case == "mitigation":
                         changed = await trial.mitigation()
                     elif repo.name == TOY and (case == "fields" or case in toy.EXTRA_CASES or case in toy.PRESSURE):
@@ -1789,7 +1836,9 @@ async def execute(
                     else:
                         changed = await trial.refactor(case)
                 except CoverageBlocked as blocked:
-                    compare_inputs(before, inputs(project))
+                    # distinguish a preflight refusal from a failed check on an edited copy
+                    if inputs(project) != before:
+                        raise RuntimeError(f"Coverage lost after editing the checkout: {blocked}") from blocked
                     record.update(status="blocked", reason=str(blocked))
             record["launch"] = check_launch(log.read_text(encoding="utf8", errors="replace"), profile, project)
             if changed:
@@ -1826,7 +1875,8 @@ async def execute(
             added = set(inputs(project)) - set(before)
             if added:
                 git(project, "add", "-N", "--", *sorted(added))
-            diff = await asyncio.to_thread(subprocess.check_output, ["git", "diff", "HEAD"], cwd=project)
+            diff_args = ["git", "diff"] if routes is not None else ["git", "diff", "HEAD"]
+            diff = await asyncio.to_thread(subprocess.check_output, diff_args, cwd=project)
             (output / "changes.diff").write_bytes(diff)
             write_json(output / "result.json", record)
         return record
@@ -1867,7 +1917,9 @@ async def run_matrix(args: argparse.Namespace, profile: Profile, output: Path, a
             repo = args.root.resolve() / name
             rev = revision(repo)
             for case in args.case or SCENARIOS:
-                if (case == "unbound" or case in toy.EXTRA_CASES or case in toy.PRESSURE) and name != TOY:
+                if (
+                    case == "unbound" or case in toy.EXTRA_CASES or case in toy.PRESSURE or case in toy.ReleaseRoutes.CASES
+                ) and name != TOY:
                     continue
                 if (case == "fields" and name not in (TOY, "jam-da")) or (case == "public" and name not in PUBLIC):
                     continue
@@ -1970,9 +2022,9 @@ def main() -> None:
     parser.add_argument("--interface", choices=INTERFACES, action="append")
     parser.add_argument(
         "--case",
-        choices=(*SCENARIOS, *toy.PRESSURE),
+        choices=(*SCENARIOS, *toy.PRESSURE, *toy.ReleaseRoutes.CASES),
         action="append",
-        help="The default excludes heap-pressure and map-pressure. Run these explicitly in serial.",
+        help="Select routes or routes-large explicitly. Run heap-pressure or map-pressure separately in serial.",
     )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--jobs", type=int, default=1, help="Concurrent isolated sessions. Use one for timing comparisons.")
